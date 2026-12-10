@@ -1,6 +1,6 @@
 # Good Old Cards
 
-Classic Klondike solitaire as a small native Rust app for Windows, macOS and Linux:
+Classic Klondike solitaire as a small native Rust app for Windows, macOS and Linux, plus a browser version for GitHub Pages:
 green felt, a blue card back, a grey status bar, and the bouncing-cards cascade when you win.
 
 ## Why it's light
@@ -23,6 +23,23 @@ cargo run --release
 
 The binary is written to `target/release/`. On Linux you need an X11 or Wayland desktop. The usual libraries
 (`libxkbcommon`, `libX11`/`libwayland`) are loaded at runtime and come with any desktop install.
+
+## Web version
+
+The same code compiles to WebAssembly. The browser build is a static site of about 0.5 MB: `index.html`, a small JS loader and the `.wasm` file. It works with a mouse or a touch screen.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock>
+./web/build.sh                # writes dist/
+python3 -m http.server -d dist
+```
+
+### Deploying to GitHub Pages
+
+`.github/workflows/pages.yml` builds the site on every push and publishes it from the default branch. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The game will then be at `https://<user>.github.io/good-old-cards/`.
+
+On touch screens, drag cards with one finger, tap the stock to deal, and double-tap a card to send it to the foundation.
 
 ## How to play
 

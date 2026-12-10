@@ -31,7 +31,9 @@ pub struct Placed {
 
 impl Layout {
     pub fn new(w: i32, h: i32, scale: f64) -> Self {
-        let fs = ((scale * 2.0).round() as i32).max(1);
+        // Status-bar font: follows the display scale, but never gets tiny on
+        // large windows or on browsers that report a misleading pixel ratio.
+        let fs = ((scale * 2.0).round() as i32).max(w.min(h) / 220).max(1);
         let status_h = 11 * fs;
         let table_h = (h - status_h).max(1);
         // Seven columns plus eight gaps of cw/7 fill the width.
@@ -55,7 +57,8 @@ impl Layout {
             top_y,
             tab_y: top_y + ch + gap,
             fan_down: (ch / 14).max(2),
-            fan_up: (ch as f32 / 4.6) as i32,
+            // Taller-than-wide screens (phones) get a more generous fan.
+            fan_up: ((ch as f32 / 4.6) as i32).max(((table_h - top_y - 2 * ch - gap) / 12).min(ch / 3)),
             waste_dx: cw / 5,
         }
     }

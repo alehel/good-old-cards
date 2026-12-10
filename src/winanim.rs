@@ -2,7 +2,8 @@
 //! one, fall under gravity, bounce on the bottom edge and leave a trail,
 //! because the screen is never cleared while the animation runs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::art::CardArt;
 use crate::game::{Card, Game, Pile, Rng};

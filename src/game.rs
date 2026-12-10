@@ -1,6 +1,6 @@
 //! Klondike rules, scoring and undo. No I/O, no rendering.
 
-use std::time::Instant;
+use web_time::Instant;
 
 /// Suits: 0 = clubs, 1 = diamonds, 2 = hearts, 3 = spades.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,8 +62,8 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn from_time() -> Self {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let t = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x1234_5678);
         Self::new(t)

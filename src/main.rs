@@ -19,8 +19,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -36,6 +35,7 @@ struct Shell {
     app: Option<App>,
     mods: ModifiersState,
     cursor: (i32, i32),
+    touch: Option<u64>,
 }
 
 impl Shell {
@@ -65,10 +65,18 @@ impl ApplicationHandler for Shell {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("Solitaire")
-            .with_inner_size(LogicalSize::new(820.0, 640.0))
-            .with_min_inner_size(LogicalSize::new(400.0, 320.0));
+        let attrs = Window::default_attributes().with_title("Solitaire");
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs
+            .with_inner_size(winit::dpi::LogicalSize::new(820.0, 640.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(400.0, 320.0));
+        // In the browser the canvas is appended to <body> and sized by CSS;
+        // winit reports its size through Resized events.
+        #[cfg(target_arch = "wasm32")]
+        let attrs = {
+            use winit::platform::web::WindowAttributesExtWebSys;
+            attrs.with_append(true)
+        };
         let window = Rc::new(el.create_window(attrs).expect("failed to create window"));
         let context = softbuffer::Context::new(window.clone()).expect("failed to create display context");
         self.surface = Some(softbuffer::Surface::new(&context, window.clone()).expect("failed to create surface"));
@@ -80,7 +88,7 @@ impl ApplicationHandler for Shell {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause
             && let Some(app) = self.app.as_mut()
-                && app.on_timer(std::time::Instant::now()) {
+                && app.on_timer(web_time::Instant::now()) {
                     self.redraw();
                 }
     }
@@ -120,6 +128,28 @@ impl ApplicationHandler for Shell {
                 }
                 self.redraw();
             }
+            // Touch screens (phones, tablets, touch laptops): the first finger
+            // acts as the left mouse button.
+            WindowEvent::Touch(t) => {
+                let pos = (t.location.x as i32, t.location.y as i32);
+                match t.phase {
+                    TouchPhase::Started if self.touch.is_none() => {
+                        self.touch = Some(t.id);
+                        self.cursor = pos;
+                        app.mouse_down(pos.0, pos.1, Button::Left);
+                    }
+                    TouchPhase::Moved if self.touch == Some(t.id) => {
+                        self.cursor = pos;
+                        app.mouse_move(pos.0, pos.1);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled if self.touch == Some(t.id) => {
+                        self.touch = None;
+                        app.mouse_up(pos.0, pos.1, Button::Left);
+                    }
+                    _ => return,
+                }
+                self.redraw();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
                 let cmd = self.mods.control_key() || self.mods.super_key();
                 let action = match event.logical_key.as_ref() {
@@ -150,6 +180,12 @@ impl ApplicationHandler for Shell {
 
 fn main() {
     let event_loop = EventLoop::new().expect("failed to start event loop");
-    let mut shell = Shell::default();
-    event_loop.run_app(&mut shell).expect("event loop error");
+    #[cfg(not(target_arch = "wasm32"))]
+    event_loop.run_app(&mut Shell::default()).expect("event loop error");
+    // The browser owns the main loop; hand the app over and return.
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        event_loop.spawn_app(Shell::default());
+    }
 }

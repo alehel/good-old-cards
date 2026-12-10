@@ -1,7 +1,8 @@
 //! Window-system independent application state: input handling, scene
 //! composition and timers. `main.rs` only forwards events here.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::art::{CardArt, FELT};
 use crate::game::{Card, Game, Pile, Rng};
