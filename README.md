@@ -9,6 +9,7 @@ green felt, a blue card back, a grey status bar, and the bouncing-cards cascade 
 - It paints into a CPU framebuffer ([softbuffer]) inside a [winit] window. It doesn't use a GPU context, a web view or an async runtime.
 - The app only runs when something happens. It sleeps between input events, wakes once a second to update the clock while a game is running, and runs at about 60 fps only during the win animation.
 - Card faces are drawn once for each card size and cached. After that, each frame is just copying those images onto the screen.
+- Only the parts of the screen that change are redrawn and sent to the window. Dragging a card updates about two card-sized rectangles per frame, not the whole window. This matters most in the browser, where every pixel sent to the canvas has to be converted.
 
 [softbuffer]: https://crates.io/crates/softbuffer
 [winit]: https://crates.io/crates/winit
@@ -51,7 +52,7 @@ On touch screens, drag cards with one finger, tap the stock to deal, and double-
 | Move everything possible to the foundations | Right-click, or `A` |
 | Undo | `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
 | New game | `F2` or `Ctrl+N` |
-| Switch between draw-one and draw-three (starts a new game) | `F3` |
+| Switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 
 Scoring uses the standard rules:
 

@@ -8,7 +8,7 @@ use web_time::Instant;
 use crate::art::CardArt;
 use crate::game::{Card, Game, Pile, Rng};
 use crate::layout::Layout;
-use crate::render::Img;
+use crate::render::{Img, Rect};
 
 /// Physics steps per second; one card stamp is drawn per step.
 const STEP_HZ: f64 = 200.0;
@@ -35,17 +35,18 @@ impl WinAnim {
         WinAnim { next_f: 3, cur: None, last: now, next_tick: now + FRAME, done: false }
     }
 
-    /// Advance to `now`, stamping cards onto `canvas`. Returns true if
-    /// anything was drawn.
-    pub fn tick(&mut self, now: Instant, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng) -> bool {
+    /// Advance to `now`, stamping cards onto `canvas`. Returns the area that
+    /// was drawn on, if any.
+    pub fn tick(&mut self, now: Instant, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng) -> Option<Rect> {
         self.next_tick = now + FRAME;
         if self.done {
-            return false;
+            return None;
         }
         let due = (now.saturating_duration_since(self.last).as_secs_f64() * STEP_HZ) as u32;
         if due == 0 {
-            return false;
+            return None;
         }
+        let mut drawn: Option<Rect> = None;
         let steps = due.min(40);
         self.last = if steps < due { now } else { self.last + Duration::from_secs_f64(due as f64 / STEP_HZ) };
 
@@ -64,12 +65,15 @@ impl WinAnim {
                 b.y = floor;
                 b.vy = -b.vy * 0.78;
             }
-            canvas.blit(art.get(b.card), b.x.round() as i32, b.y.round() as i32, l.table_h);
+            let r = Rect { x: b.x.round() as i32, y: b.y.round() as i32, w: l.cw, h: l.ch };
+            canvas.blit(art.get(b.card), r.x, r.y, l.table_h);
+            // The stamp also covers the foundation slot redrawn at launch.
+            drawn = Some(drawn.map_or(r, |d| d.union(r)));
             if b.x + (l.cw as f32) < 0.0 || b.x > l.w as f32 {
                 self.cur = None;
             }
         }
-        true
+        drawn
     }
 
     fn launch(&mut self, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng, s: f32) -> bool {
@@ -95,5 +99,4 @@ impl WinAnim {
         }
         false
     }
-
 }

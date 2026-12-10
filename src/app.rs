@@ -7,7 +7,7 @@ use web_time::Instant;
 use crate::art::{CardArt, FELT};
 use crate::game::{Card, Game, Pile, Rng};
 use crate::layout::{Layout, Placed};
-use crate::render::{text_width, Img};
+use crate::render::{diff_bbox, text_width, Damage, Img, Rect};
 use crate::winanim::WinAnim;
 
 pub enum Action {
@@ -55,13 +55,18 @@ pub struct App {
     scene_dirty: bool,
     status_dirty: bool,
     canvas_dirty: bool,
+    /// Where the dragged cards were last drawn on the canvas.
+    drag_drawn: Option<Rect>,
+    /// Parts of the canvas changed since the last `frame()`.
+    damage: Damage,
 }
 
 impl App {
     pub fn new(w: i32, h: i32, scale: f64) -> Self {
         let layout = Layout::new(w, h, scale);
         let mut rng = Rng::from_time();
-        let game = Game::new(false, &mut rng);
+        // Draw three, like the classic default.
+        let game = Game::new(true, &mut rng);
         App {
             art: CardArt::new(layout.cw, layout.ch),
             layout,
@@ -76,6 +81,8 @@ impl App {
             scene_dirty: true,
             status_dirty: true,
             canvas_dirty: true,
+            drag_drawn: None,
+            damage: Damage::Full,
         }
     }
 
@@ -91,6 +98,7 @@ impl App {
         self.canvas.resize(w, h);
         self.drag = None;
         self.scene_dirty = true;
+        self.damage = Damage::Full;
     }
 
     // ------------------------------------------------------------- input ---
@@ -256,11 +264,15 @@ impl App {
                 return true;
             }
             let drew = w.tick(now, &mut self.game, &self.layout, &self.art, &mut self.canvas, &mut self.rng);
-            if w.done {
+            let done = w.done;
+            if let Some(r) = drew {
+                self.damage.add(r);
+            }
+            if done {
                 self.draw_banner();
                 return true;
             }
-            return drew;
+            return drew.is_some();
         }
         if self.game.running() {
             self.status_dirty = true;
@@ -271,8 +283,8 @@ impl App {
 
     // ------------------------------------------------------------ render ---
 
-    /// Compose the frame to present.
-    pub fn frame(&mut self) -> &Img {
+    /// Compose the frame to present, and report which parts of it changed.
+    pub fn frame(&mut self) -> (&Img, Damage) {
         if self.scene_dirty {
             self.render_scene();
             self.scene_dirty = false;
@@ -281,30 +293,48 @@ impl App {
         } else if self.status_dirty && self.win.is_none() {
             self.render_status();
             self.status_dirty = false;
-            self.canvas_dirty = true;
+            let l = &self.layout;
+            let r = Rect { x: 0, y: l.table_h, w: l.w, h: l.status_h };
+            self.canvas.copy_rect(&self.scene, r);
+            self.damage.add(r);
         }
-        if self.win.is_some() {
-            // The canvas accumulates the animation; only reset it when the
-            // scene itself changed (e.g. a resize).
-            if self.canvas_dirty {
-                self.canvas.copy_from(&self.scene);
-                self.canvas_dirty = false;
-                if self.win.as_ref().is_some_and(|w| w.done) {
-                    self.draw_banner();
+        if self.canvas_dirty {
+            // Only send what actually changed: a move touches a column or
+            // two, not the whole table.
+            if self.damage != Damage::Full {
+                if let Some(r) = diff_bbox(&self.canvas, &self.scene) {
+                    self.canvas.copy_rect(&self.scene, r);
+                    self.damage.add(r);
                 }
+            } else {
+                self.canvas.copy_from(&self.scene);
             }
-            return &self.canvas;
-        }
-        self.canvas.copy_from(&self.scene);
-        self.canvas_dirty = false;
-        if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
-            let (fx, fy) = (d.x - d.gx, d.y - d.gy);
-            let fan = self.layout.fan_up;
-            for (i, &c) in d.cards.iter().enumerate() {
-                self.canvas.blit(self.art.get(c), fx, fy + i as i32 * fan, self.layout.h);
+            self.canvas_dirty = false;
+            self.drag_drawn = None;
+            if self.win.as_ref().is_some_and(|w| w.done) {
+                self.draw_banner();
             }
         }
-        &self.canvas
+        // While the win animation runs the canvas accumulates its trails.
+        if self.win.is_none() {
+            // Move the dragged cards: restore what was under them, then draw
+            // them at the new spot. Only those two rectangles change.
+            if let Some(old) = self.drag_drawn.take() {
+                self.canvas.copy_rect(&self.scene, old);
+                self.damage.add(old);
+            }
+            if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
+                let (fx, fy) = (d.x - d.gx, d.y - d.gy);
+                let fan = self.layout.fan_up;
+                for (i, &c) in d.cards.iter().enumerate() {
+                    self.canvas.blit(self.art.get(c), fx, fy + i as i32 * fan, self.layout.h);
+                }
+                let r = Rect { x: fx, y: fy, w: self.layout.cw, h: self.layout.ch + (d.cards.len() as i32 - 1) * fan };
+                self.drag_drawn = Some(r);
+                self.damage.add(r);
+            }
+        }
+        (&self.canvas, std::mem::take(&mut self.damage))
     }
 
     fn render_scene(&mut self) {
@@ -361,6 +391,7 @@ impl App {
         let tw = lines.iter().map(|t| text_width(t, s)).max().unwrap_or(0);
         let (bw, bh) = (tw + 16 * s, lines.len() as i32 * 10 * s + 10 * s);
         let (bx, by) = ((l.w - bw) / 2, (l.table_h - bh) / 2);
+        self.damage.add(Rect { x: bx, y: by, w: bw + s, h: bh + s });
         let c = &mut self.canvas;
         c.fill_rect(bx + s, by + s, bw, bh, 0x00_00_00);
         c.fill_rect(bx, by, bw, bh, 0xC0_C0_C0);
@@ -396,7 +427,7 @@ mod tests {
             app.game.draw();
         }
         app.scene_dirty = true;
-        save(app.frame(), "table");
+        save(app.frame().0, "table");
 
         // Drag the top card of the last column.
         let (x, y) = {
@@ -406,7 +437,21 @@ mod tests {
         };
         app.mouse_down(x, y, Button::Left);
         assert!(app.mouse_move(x - 150, y + 120));
-        save(app.frame(), "drag");
+        // Starting a drag only repaints the area around the lifted cards...
+        let (_, dmg) = app.frame();
+        let Damage::Rects(r) = dmg else { panic!("drag start repainted everything: {dmg:?}") };
+        assert!(r.iter().all(|r| r.w <= 2 * app.layout.cw + 160 && r.h < app.layout.h / 2), "{r:?}");
+        // ...and moving it only the old and new card positions.
+        app.mouse_move(x - 140, y + 130);
+        let (img, dmg) = app.frame();
+        let Damage::Rects(r) = dmg else { panic!("drag move repainted everything: {dmg:?}") };
+        assert_eq!(r.len(), 2);
+        // The incremental canvas must match a from-scratch composition.
+        let incremental = img.px.clone();
+        app.damage = Damage::Full;
+        app.canvas_dirty = true;
+        assert!(app.frame().0.px == incremental, "incremental drag frame differs from a full redraw");
+        save(app.frame().0, "drag");
         app.action(Action::Cancel);
 
         // Every face, for checking the artwork.
@@ -438,13 +483,13 @@ mod tests {
             t += Duration::from_millis(16);
             app.on_timer(t);
         }
-        save(app.frame(), "win");
+        save(app.frame().0, "win");
         for _ in 0..20000 {
             t += Duration::from_millis(16);
             app.on_timer(t);
         }
         assert!(app.win.as_ref().unwrap().done);
-        save(app.frame(), "win_done");
+        save(app.frame().0, "win_done");
         app.mouse_down(10, 10, Button::Left);
         assert!(app.win.is_none() && !app.game.won());
     }

@@ -147,3 +147,79 @@ fn mix(d: u32, s: u32, a: u32) -> u32 {
     let c = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * ia) / 255) << sh;
     c(16) | c(8) | c(0)
 }
+
+/// A screen rectangle, used to track which parts of the frame changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn union(self, o: Rect) -> Rect {
+        let (x0, y0) = (self.x.min(o.x), self.y.min(o.y));
+        let (x1, y1) = ((self.x + self.w).max(o.x + o.w), (self.y + self.h).max(o.y + o.h));
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+
+    /// Clip to a `w` x `h` image; `None` if nothing is left.
+    pub fn clip(self, w: i32, h: i32) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(0), self.y.max(0));
+        let (x1, y1) = ((self.x + self.w).min(w), (self.y + self.h).min(h));
+        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+}
+
+/// What changed in the frame since it was last presented.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Damage {
+    #[default]
+    None,
+    Rects(Vec<Rect>),
+    Full,
+}
+
+impl Damage {
+    pub fn add(&mut self, r: Rect) {
+        match self {
+            Damage::Full => {}
+            Damage::None => *self = Damage::Rects(vec![r]),
+            Damage::Rects(v) => v.push(r),
+        }
+    }
+}
+
+impl Img {
+    /// Copy the pixels of `r` from `src` (same size as `self`).
+    pub fn copy_rect(&mut self, src: &Img, r: Rect) {
+        let Some(r) = r.clip(self.w.min(src.w), self.h.min(src.h)) else { return };
+        for y in r.y..r.y + r.h {
+            let a = (y * self.w + r.x) as usize;
+            let b = (y * src.w + r.x) as usize;
+            self.px[a..a + r.w as usize].copy_from_slice(&src.px[b..b + r.w as usize]);
+        }
+    }
+}
+
+/// Bounding box of the pixels that differ between two same-sized images.
+pub fn diff_bbox(a: &Img, b: &Img) -> Option<Rect> {
+    if a.w != b.w || a.h != b.h {
+        return Some(Rect { x: 0, y: 0, w: a.w.max(b.w), h: a.h.max(b.h) });
+    }
+    let w = a.w as usize;
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+    for (y, (ra, rb)) in a.px.chunks_exact(w).zip(b.px.chunks_exact(w)).enumerate() {
+        if ra == rb {
+            continue;
+        }
+        let first = ra.iter().zip(rb).position(|(p, q)| p != q).unwrap();
+        let last = w - 1 - ra.iter().rev().zip(rb.iter().rev()).position(|(p, q)| p != q).unwrap();
+        x0 = x0.min(first);
+        x1 = x1.max(last + 1);
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    (y0 != usize::MAX).then(|| Rect { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as i32, h: (y1 - y0) as i32 })
+}

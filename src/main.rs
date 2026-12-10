@@ -15,6 +15,7 @@ mod layout;
 mod render;
 mod winanim;
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
@@ -25,6 +26,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use app::{Action, App, Button};
+use render::{Damage, Rect};
 
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
@@ -36,6 +38,8 @@ struct Shell {
     mods: ModifiersState,
     cursor: (i32, i32),
     touch: Option<u64>,
+    /// Damage of recently presented frames, newest first (`None` = full).
+    history: VecDeque<Option<Vec<Rect>>>,
 }
 
 impl Shell {
@@ -45,18 +49,69 @@ impl Shell {
         }
     }
 
+    /// Copy the frame into the window, sending only what changed when the
+    /// platform lets us. Dragging a card then costs about two card-sized
+    /// rectangles per frame instead of the whole window.
     fn present(&mut self) {
         let (Some(surface), Some(app)) = (self.surface.as_mut(), self.app.as_mut()) else { return };
-        let frame = app.frame();
+        let (frame, damage) = app.frame();
         let (Some(w), Some(h)) = (NonZeroU32::new(frame.w as u32), NonZeroU32::new(frame.h as u32)) else { return };
+        let damage = match damage {
+            Damage::Rects(v) => Some(v.into_iter().filter_map(|r| r.clip(frame.w, frame.h)).collect::<Vec<_>>()),
+            // Browsers keep the canvas contents, so a redraw with no changes
+            // has nothing to send. Desktop redraws may be the system asking
+            // for a repaint (e.g. after the window was uncovered).
+            Damage::None if cfg!(target_arch = "wasm32") => return,
+            Damage::None | Damage::Full => None,
+        };
         if surface.resize(w, h).is_err() {
             return;
         }
-        if let Ok(mut buf) = surface.buffer_mut()
-            && buf.len() == frame.px.len() {
+        let Ok(mut buf) = surface.buffer_mut() else { return };
+        if buf.len() != frame.px.len() {
+            return;
+        }
+        // A buffer that is `age` frames old misses the changes of the last
+        // `age` frames, so all of those regions have to be copied.
+        let age = buf.age() as usize;
+        let mut rects = damage.clone();
+        if age == 0 || age > self.history.len() + 1 {
+            rects = None;
+        } else {
+            for past in self.history.iter().take(age - 1) {
+                match (&mut rects, past) {
+                    (Some(r), Some(p)) => r.extend_from_slice(p),
+                    _ => rects = None,
+                }
+            }
+        }
+        self.history.push_front(damage);
+        self.history.truncate(3);
+
+        match rects {
+            None => {
                 buf.copy_from_slice(&frame.px);
                 let _ = buf.present();
             }
+            Some(rects) if rects.is_empty() => {}
+            Some(rects) => {
+                let width = frame.w as usize;
+                let mut sb = Vec::with_capacity(rects.len());
+                for r in rects {
+                    for y in r.y..r.y + r.h {
+                        let a = y as usize * width + r.x as usize;
+                        buf[a..a + r.w as usize].copy_from_slice(&frame.px[a..a + r.w as usize]);
+                    }
+                    sb.push(softbuffer::Rect {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        width: NonZeroU32::new(r.w as u32).unwrap(),
+                        height: NonZeroU32::new(r.h as u32).unwrap(),
+                    });
+                }
+                let _ = buf.present_with_damage(&sb);
+            }
+        }
     }
 }
 

@@ -33,7 +33,7 @@ impl Layout {
     pub fn new(w: i32, h: i32, scale: f64) -> Self {
         // Status-bar font: follows the display scale, but never gets tiny on
         // large windows or on browsers that report a misleading pixel ratio.
-        let fs = ((scale * 2.0).round() as i32).max(w.min(h) / 220).max(1);
+        let fs = ((scale * 2.0).round() as i32).max(w.min(h) / 400).max(1);
         let status_h = 11 * fs;
         let table_h = (h - status_h).max(1);
         // Seven columns plus eight gaps of cw/7 fill the width.
