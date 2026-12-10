@@ -38,7 +38,7 @@ python3 -m http.server -d dist
 
 ### Deploying to GitHub Pages
 
-`.github/workflows/pages.yml` builds the site on every push and publishes it from the default branch. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The game will then be at `https://<user>.github.io/good-old-cards/`.
+`.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The game will then be at `https://<user>.github.io/good-old-cards/`.
 
 On touch screens, drag cards with one finger, tap the stock to deal, and double-tap a card to send it to the foundation.
 
