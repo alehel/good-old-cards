@@ -1,0 +1,450 @@
+//! Window-system independent application state: input handling, scene
+//! composition and timers. `main.rs` only forwards events here.
+
+use std::time::{Duration, Instant};
+
+use crate::art::{CardArt, FELT};
+use crate::game::{Card, Game, Pile, Rng};
+use crate::layout::{Layout, Placed};
+use crate::render::{text_width, Img};
+use crate::winanim::WinAnim;
+
+pub enum Action {
+    NewGame,
+    Undo,
+    ToggleDraw,
+    AutoPlay,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Button {
+    Left,
+    Right,
+}
+
+struct Drag {
+    from: Pile,
+    idx: usize,
+    cards: Vec<Card>,
+    /// Grab offset inside the first card.
+    gx: i32,
+    gy: i32,
+    x: i32,
+    y: i32,
+    press: (i32, i32),
+    active: bool,
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+
+pub struct App {
+    pub layout: Layout,
+    art: CardArt,
+    game: Game,
+    rng: Rng,
+    /// Everything except the cards being dragged.
+    scene: Img,
+    /// What gets presented. Persistent so the win animation can leave trails.
+    canvas: Img,
+    placed: Vec<Placed>,
+    drag: Option<Drag>,
+    win: Option<WinAnim>,
+    last_click: Option<(Instant, Pile, usize)>,
+    scene_dirty: bool,
+    status_dirty: bool,
+    canvas_dirty: bool,
+}
+
+impl App {
+    pub fn new(w: i32, h: i32, scale: f64) -> Self {
+        let layout = Layout::new(w, h, scale);
+        let mut rng = Rng::from_time();
+        let game = Game::new(false, &mut rng);
+        App {
+            art: CardArt::new(layout.cw, layout.ch),
+            layout,
+            game,
+            rng,
+            scene: Img::new(w, h, 0),
+            canvas: Img::new(w, h, 0),
+            placed: Vec::new(),
+            drag: None,
+            win: None,
+            last_click: None,
+            scene_dirty: true,
+            status_dirty: true,
+            canvas_dirty: true,
+        }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32, scale: f64) {
+        if w == self.layout.w && h == self.layout.h && Layout::new(w, h, scale).fs == self.layout.fs {
+            return;
+        }
+        self.layout = Layout::new(w, h, scale);
+        if self.layout.cw != self.art.w || self.layout.ch != self.art.h {
+            self.art = CardArt::new(self.layout.cw, self.layout.ch);
+        }
+        self.scene.resize(w, h);
+        self.canvas.resize(w, h);
+        self.drag = None;
+        self.scene_dirty = true;
+    }
+
+    // ------------------------------------------------------------- input ---
+
+    pub fn action(&mut self, a: Action) {
+        match a {
+            Action::NewGame => self.new_game(self.game.draw_three),
+            Action::ToggleDraw => self.new_game(!self.game.draw_three),
+            Action::Undo => {
+                if self.drag.is_none() && self.game.undo() {
+                    self.scene_dirty = true;
+                }
+            }
+            Action::AutoPlay => self.auto_play(),
+            Action::Cancel => {
+                if self.drag.take().is_some_and(|d| d.active) {
+                    self.scene_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn new_game(&mut self, draw_three: bool) {
+        self.game = Game::new(draw_three, &mut self.rng);
+        self.win = None;
+        self.drag = None;
+        self.last_click = None;
+        self.scene_dirty = true;
+    }
+
+    fn auto_play(&mut self) {
+        if self.drag.is_none() && self.win.is_none() && self.game.auto_play() > 0 {
+            self.after_move();
+        }
+    }
+
+    fn after_move(&mut self) {
+        self.scene_dirty = true;
+        if self.game.won() && self.win.is_none() {
+            self.win = Some(WinAnim::new(Instant::now()));
+        }
+    }
+
+    pub fn mouse_down(&mut self, x: i32, y: i32, b: Button) {
+        if self.win.is_some() {
+            self.new_game(self.game.draw_three);
+            return;
+        }
+        if b == Button::Right {
+            self.auto_play();
+            return;
+        }
+        if self.scene_dirty {
+            self.layout.place(&self.game, &mut self.placed);
+        }
+        let hit = self.layout.hit_card(&self.placed, x, y);
+        if let Some(p) = hit
+            && self.game.can_pick(p.pile, p.idx) {
+                self.drag = Some(Drag {
+                    from: p.pile,
+                    idx: p.idx,
+                    cards: self.game.s.pile(p.pile)[p.idx..].to_vec(),
+                    gx: x - p.x,
+                    gy: y - p.y,
+                    x,
+                    y,
+                    press: (x, y),
+                    active: false,
+                });
+                return;
+            }
+        // Plain clicks: the stock, or a face-down card left on a column.
+        match hit.map(|p| p.pile).or_else(|| self.layout.hit_slot(x, y)) {
+            Some(Pile::Stock) => {
+                if self.game.draw() {
+                    self.after_move();
+                }
+            }
+            Some(Pile::Tableau(t))
+                if hit.is_some_and(|p| p.idx + 1 == self.game.s.tableau[t].len()) && self.game.flip(t) => {
+                    self.after_move();
+                }
+            _ => {}
+        }
+    }
+
+    /// Returns true if a redraw is needed.
+    pub fn mouse_move(&mut self, x: i32, y: i32) -> bool {
+        let Some(d) = self.drag.as_mut() else { return false };
+        d.x = x;
+        d.y = y;
+        if !d.active && ((x - d.press.0).abs() > 3 || (y - d.press.1).abs() > 3) {
+            d.active = true;
+            self.scene_dirty = true;
+        }
+        d.active
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32, b: Button) {
+        if b != Button::Left {
+            return;
+        }
+        let Some(d) = self.drag.take() else { return };
+        if d.active {
+            self.scene_dirty = true;
+            if let Some(to) = self.drop_target(&d, x, y)
+                && self.game.move_cards(d.from, d.idx, to) {
+                    self.after_move();
+                }
+            self.last_click = None;
+            return;
+        }
+        // A click on a face-up card: double-click sends it home.
+        let now = Instant::now();
+        let double = self
+            .last_click
+            .is_some_and(|(t, p, i)| p == d.from && i == d.idx && now.duration_since(t) < DOUBLE_CLICK);
+        if double {
+            self.last_click = None;
+            if d.idx + 1 == self.game.s.pile(d.from).len() && self.game.to_foundation(d.from) {
+                self.after_move();
+            }
+        } else {
+            self.last_click = Some((now, d.from, d.idx));
+        }
+    }
+
+    /// The valid pile that the dragged cards overlap the most.
+    fn drop_target(&self, d: &Drag, x: i32, y: i32) -> Option<Pile> {
+        let l = &self.layout;
+        let (dx, dy) = (x - d.gx, y - d.gy);
+        let piles = (0..7).map(Pile::Tableau).chain((0..4).map(Pile::Foundation));
+        piles
+            .filter(|&p| p != d.from && self.game.can_drop(&d.cards, p))
+            .filter_map(|p| {
+                let (px, mut py) = l.slot(p);
+                if let Some(top) = self.placed.iter().rev().find(|c| c.pile == p) {
+                    py = top.y;
+                }
+                let ox = (dx + l.cw).min(px + l.cw) - dx.max(px);
+                let oy = (dy + l.ch).min(py + l.ch) - dy.max(py);
+                (ox > 0 && oy > 0).then_some((ox * oy, p))
+            })
+            .max_by_key(|&(area, _)| area)
+            .map(|(_, p)| p)
+    }
+
+    // ------------------------------------------------------------ timers ---
+
+    /// When the event loop should wake us next, if ever.
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        if let Some(w) = &self.win {
+            return (!w.done).then_some(w.next_tick);
+        }
+        let start = self.game.started_at().filter(|_| self.game.running())?;
+        Some(start + Duration::from_secs(self.game.elapsed() + 1))
+    }
+
+    /// Called when a wakeup is due. Returns true if a redraw is needed.
+    pub fn on_timer(&mut self, now: Instant) -> bool {
+        if let Some(w) = self.win.as_mut() {
+            if self.canvas_dirty || self.scene_dirty {
+                return true;
+            }
+            let drew = w.tick(now, &mut self.game, &self.layout, &self.art, &mut self.canvas, &mut self.rng);
+            if w.done {
+                self.draw_banner();
+                return true;
+            }
+            return drew;
+        }
+        if self.game.running() {
+            self.status_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    // ------------------------------------------------------------ render ---
+
+    /// Compose the frame to present.
+    pub fn frame(&mut self) -> &Img {
+        if self.scene_dirty {
+            self.render_scene();
+            self.scene_dirty = false;
+            self.status_dirty = false;
+            self.canvas_dirty = true;
+        } else if self.status_dirty && self.win.is_none() {
+            self.render_status();
+            self.status_dirty = false;
+            self.canvas_dirty = true;
+        }
+        if self.win.is_some() {
+            // The canvas accumulates the animation; only reset it when the
+            // scene itself changed (e.g. a resize).
+            if self.canvas_dirty {
+                self.canvas.copy_from(&self.scene);
+                self.canvas_dirty = false;
+                if self.win.as_ref().is_some_and(|w| w.done) {
+                    self.draw_banner();
+                }
+            }
+            return &self.canvas;
+        }
+        self.canvas.copy_from(&self.scene);
+        self.canvas_dirty = false;
+        if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
+            let (fx, fy) = (d.x - d.gx, d.y - d.gy);
+            let fan = self.layout.fan_up;
+            for (i, &c) in d.cards.iter().enumerate() {
+                self.canvas.blit(self.art.get(c), fx, fy + i as i32 * fan, self.layout.h);
+            }
+        }
+        &self.canvas
+    }
+
+    fn render_scene(&mut self) {
+        let l = &self.layout;
+        self.scene.fill_rect(0, 0, l.w, l.table_h, FELT);
+        for p in [Pile::Waste].into_iter().chain((0..4).map(Pile::Foundation)).chain((0..7).map(Pile::Tableau)) {
+            let (x, y) = l.slot(p);
+            self.scene.blit(&self.art.slot, x, y, l.table_h);
+        }
+        let (sx, sy) = l.slot(Pile::Stock);
+        self.scene.blit(&self.art.stock_slot, sx, sy, l.table_h);
+
+        l.place(&self.game, &mut self.placed);
+        let skip = self.drag.as_ref().filter(|d| d.active).map(|d| (d.from, d.idx));
+        for p in &self.placed {
+            if skip.is_some_and(|(pile, idx)| p.pile == pile && p.idx >= idx) {
+                continue;
+            }
+            // Only the top few cards of a squared-up pile can be seen.
+            let len = self.game.s.pile(p.pile).len();
+            if matches!(p.pile, Pile::Stock | Pile::Foundation(_) | Pile::Waste) && p.idx + 4 < len {
+                continue;
+            }
+            self.scene.blit(self.art.get(p.card), p.x, p.y, l.table_h);
+        }
+        self.render_status();
+    }
+
+    fn render_status(&mut self) {
+        let l = &self.layout;
+        let (y0, fs) = (l.table_h, l.fs);
+        self.scene.fill_rect(0, y0, l.w, l.status_h, 0xC0_C0_C0);
+        self.scene.fill_rect(0, y0, l.w, fs.max(1), 0xFF_FF_FF);
+        let ty = y0 + 2 * fs + (l.status_h - 2 * fs - 7 * fs) / 2;
+        let left = if self.game.won() {
+            format!("You win!  Score: {}  Time: {}", self.game.score(), self.game.elapsed())
+        } else {
+            format!("Score: {}   Time: {}", self.game.score(), self.game.elapsed())
+        };
+        let mode = if self.game.draw_three { "Draw 3" } else { "Draw 1" };
+        let right = format!("{mode}  |  F2 New  F3 Draw 1/3  Ctrl+Z Undo");
+        let pad = 4 * fs;
+        self.scene.text(pad, ty, fs, 0, &left);
+        let rw = text_width(&right, fs);
+        if pad + text_width(&left, fs) + 8 * fs + rw <= l.w - pad {
+            self.scene.text(l.w - pad - rw, ty, fs, 0x30_30_30, &right);
+        }
+    }
+
+    fn draw_banner(&mut self) {
+        let l = &self.layout;
+        let s = (l.fs * 3 / 2).max(1);
+        let lines = ["Congratulations, you win!", "", "Click or press F2 to deal again."];
+        let tw = lines.iter().map(|t| text_width(t, s)).max().unwrap_or(0);
+        let (bw, bh) = (tw + 16 * s, lines.len() as i32 * 10 * s + 10 * s);
+        let (bx, by) = ((l.w - bw) / 2, (l.table_h - bh) / 2);
+        let c = &mut self.canvas;
+        c.fill_rect(bx + s, by + s, bw, bh, 0x00_00_00);
+        c.fill_rect(bx, by, bw, bh, 0xC0_C0_C0);
+        c.fill_rect(bx, by, bw, s, 0xFF_FF_FF);
+        c.fill_rect(bx, by, s, bh, 0xFF_FF_FF);
+        c.fill_rect(bx, by + bh - s, bw, s, 0x80_80_80);
+        c.fill_rect(bx + bw - s, by, s, bh, 0x80_80_80);
+        for (i, t) in lines.iter().enumerate() {
+            let x = bx + (bw - text_width(t, s)) / 2;
+            c.text(x, by + 8 * s + i as i32 * 10 * s, s, 0, t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn save(img: &Img, name: &str) {
+        let Ok(dir) = std::env::var("SNAPSHOT_DIR") else { return };
+        let mut f = std::fs::File::create(format!("{dir}/{name}.ppm")).unwrap();
+        write!(f, "P6\n{} {}\n255\n", img.w, img.h).unwrap();
+        let bytes: Vec<u8> = img.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        f.write_all(&bytes).unwrap();
+    }
+
+    #[test]
+    fn renders_table_drag_and_win() {
+        let mut app = App::new(1000, 760, 1.0);
+        app.game = Game::new(true, &mut Rng::new(5));
+        for _ in 0..2 {
+            app.game.draw();
+        }
+        app.scene_dirty = true;
+        save(app.frame(), "table");
+
+        // Drag the top card of the last column.
+        let (x, y) = {
+            app.layout.place(&app.game, &mut app.placed);
+            let p = app.placed.iter().rev().find(|p| p.pile == Pile::Tableau(6)).unwrap();
+            (p.x + 10, p.y + 10)
+        };
+        app.mouse_down(x, y, Button::Left);
+        assert!(app.mouse_move(x - 150, y + 120));
+        save(app.frame(), "drag");
+        app.action(Action::Cancel);
+
+        // Every face, for checking the artwork.
+        let mut sheet = Img::new(13 * (app.art.w + 4), 4 * (app.art.h + 4) + app.art.h + 4, 0x00_80_00);
+        for s in 0..4u8 {
+            for r in 1..=13u8 {
+                let c = Card { suit: s, rank: r, up: true };
+                sheet.blit(app.art.get(c), (r as i32 - 1) * (app.art.w + 4), s as i32 * (app.art.h + 4), sheet.h);
+            }
+        }
+        sheet.blit(app.art.get(Card { suit: 0, rank: 1, up: false }), 0, 4 * (app.art.h + 4), sheet.h);
+        sheet.blit(&app.art.stock_slot, app.art.w + 4, 4 * (app.art.h + 4), sheet.h);
+        save(&sheet, "cards");
+
+        // Win and run the cascade for a while.
+        let mut g = Game::new(false, &mut Rng::new(9));
+        g.s = Default::default();
+        for s in 0..4u8 {
+            for r in (1..=13u8).rev() {
+                g.s.tableau[s as usize].push(Card { suit: s, rank: r, up: true });
+            }
+        }
+        app.game = g;
+        app.auto_play();
+        assert!(app.win.is_some());
+        app.frame();
+        let mut t = Instant::now();
+        for _ in 0..800 {
+            t += Duration::from_millis(16);
+            app.on_timer(t);
+        }
+        save(app.frame(), "win");
+        for _ in 0..20000 {
+            t += Duration::from_millis(16);
+            app.on_timer(t);
+        }
+        assert!(app.win.as_ref().unwrap().done);
+        save(app.frame(), "win_done");
+        app.mouse_down(10, 10, Button::Left);
+        assert!(app.win.is_none() && !app.game.won());
+    }
+}

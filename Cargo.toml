@@ -1,0 +1,19 @@
+[package]
+name = "good-old-cards"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = "0.30.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Card art is generated at startup; keep debug builds snappy too.
+[profile.dev]
+opt-level = 1

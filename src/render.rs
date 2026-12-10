@@ -1,0 +1,149 @@
+//! Minimal software rasterizer: an ARGB/RGB pixel buffer with the handful of
+//! operations the game needs. Everything is CPU-side and allocation-free in
+//! the hot paths.
+
+use crate::font;
+
+#[derive(Clone)]
+pub struct Img {
+    pub w: i32,
+    pub h: i32,
+    /// 0xAARRGGBB for sprites, 0x00RRGGBB for the screen canvas.
+    pub px: Vec<u32>,
+}
+
+impl Img {
+    pub fn new(w: i32, h: i32, fill: u32) -> Self {
+        let (w, h) = (w.max(0), h.max(0));
+        Img { w, h, px: vec![fill; (w * h) as usize] }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        let (w, h) = (w.max(0), h.max(0));
+        self.w = w;
+        self.h = h;
+        self.px.clear();
+        self.px.resize((w * h) as usize, 0);
+    }
+
+    pub fn copy_from(&mut self, o: &Img) {
+        if self.w != o.w || self.h != o.h {
+            self.resize(o.w, o.h);
+        }
+        self.px.copy_from_slice(&o.px);
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for yy in y0..y1 {
+            let r = (yy * self.w) as usize;
+            self.px[r + x0 as usize..r + x1 as usize].fill(c);
+        }
+    }
+
+    /// Alpha-blit a sprite onto an opaque canvas, clipped to rows `< clip_h`.
+    pub fn blit(&mut self, src: &Img, x: i32, y: i32, clip_h: i32) {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let x1 = (x + src.w).min(self.w);
+        let y1 = (y + src.h).min(self.h).min(clip_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let n = (x1 - x0) as usize;
+        for yy in y0..y1 {
+            let so = ((yy - y) * src.w + (x0 - x)) as usize;
+            let dof = (yy * self.w + x0) as usize;
+            let s = &src.px[so..so + n];
+            let d = &mut self.px[dof..dof + n];
+            for (dp, &sp) in d.iter_mut().zip(s) {
+                let a = sp >> 24;
+                if a == 255 {
+                    *dp = sp & 0xFF_FFFF;
+                } else if a != 0 {
+                    *dp = mix(*dp, sp, a);
+                }
+            }
+        }
+    }
+
+    /// Blend `color` with coverage `a` (0..1) over the ARGB pixel at `i`.
+    fn blend(&mut self, i: usize, c: u32, a: f32) {
+        let d = self.px[i];
+        let da = (d >> 24) as f32 / 255.0;
+        let oa = a + da * (1.0 - a);
+        if oa <= 0.0 {
+            return;
+        }
+        let ch = |sh: u32| -> u32 {
+            let s = ((c >> sh) & 255) as f32;
+            let dd = ((d >> sh) & 255) as f32;
+            (((s * a + dd * da * (1.0 - a)) / oa) + 0.5) as u32
+        };
+        self.px[i] = (((oa * 255.0) + 0.5) as u32) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0);
+    }
+
+    /// Anti-aliased fill of an arbitrary shape given by an inside test in
+    /// pixel coordinates. Used only when building cached sprites.
+    pub fn fill_cov(&mut self, bx0: f32, by0: f32, bx1: f32, by1: f32, color: u32, f: impl Fn(f32, f32) -> bool) {
+        let x0 = (bx0.floor() as i32).max(0);
+        let y0 = (by0.floor() as i32).max(0);
+        let x1 = (bx1.ceil() as i32).min(self.w);
+        let y1 = (by1.ceil() as i32).min(self.h);
+        const S: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (fx, fy) = (px as f32, py as f32);
+                let c0 = f(fx + 0.125, fy + 0.125);
+                let uniform = c0 == f(fx + 0.875, fy + 0.125)
+                    && c0 == f(fx + 0.125, fy + 0.875)
+                    && c0 == f(fx + 0.875, fy + 0.875)
+                    && c0 == f(fx + 0.5, fy + 0.5);
+                let cov = if uniform {
+                    if c0 { 1.0 } else { 0.0 }
+                } else {
+                    let mut n = 0;
+                    for sy in S {
+                        for sx in S {
+                            n += f(fx + sx, fy + sy) as u32;
+                        }
+                    }
+                    n as f32 / 16.0
+                };
+                if cov > 0.0 {
+                    self.blend((py * self.w + px) as usize, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Pixel-exact text at an integer scale (for the status bar / banners).
+    pub fn text(&mut self, x: i32, y: i32, s: i32, color: u32, txt: &str) {
+        for (i, ch) in txt.chars().enumerate() {
+            let g = font::glyph(ch);
+            let ox = x + i as i32 * 6 * s;
+            for gy in 0..7 {
+                for gx in 0..5 {
+                    if font::on(&g, gx, gy) {
+                        self.fill_rect(ox + gx as i32 * s, y + gy as i32 * s, s, s, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn text_width(txt: &str, s: i32) -> i32 {
+    let n = txt.chars().count() as i32;
+    if n == 0 { 0 } else { n * 6 * s - s }
+}
+
+#[inline]
+fn mix(d: u32, s: u32, a: u32) -> u32 {
+    let ia = 255 - a;
+    let c = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * ia) / 255) << sh;
+    c(16) | c(8) | c(0)
+}
