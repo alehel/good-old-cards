@@ -40,7 +40,7 @@ python3 -m http.server -d dist
 
 `.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The game will then be at `https://<user>.github.io/good-old-cards/`.
 
-On touch screens, drag cards with one finger, tap the stock to deal, and double-tap a card to send it to the foundation.
+On touch screens, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again.
 
 ## How to play
 
@@ -51,7 +51,7 @@ On touch screens, drag cards with one finger, tap the stock to deal, and double-
 | Send a card to the foundation | Double-click it |
 | Move everything possible to the foundations | Right-click, or `A` |
 | Undo | `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
-| New game | `F2` or `Ctrl+N` |
+| New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
 | Switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 
 Scoring uses the standard rules:

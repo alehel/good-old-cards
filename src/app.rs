@@ -59,6 +59,10 @@ pub struct App {
     drag_drawn: Option<Rect>,
     /// Parts of the canvas changed since the last `frame()`.
     damage: Damage,
+    /// The "New Game" button in the status bar, as last drawn.
+    new_btn: Option<Rect>,
+    /// The button is held down (it acts on release, like a real button).
+    new_btn_down: bool,
 }
 
 impl App {
@@ -83,6 +87,8 @@ impl App {
             canvas_dirty: true,
             drag_drawn: None,
             damage: Damage::Full,
+            new_btn: None,
+            new_btn_down: false,
         }
     }
 
@@ -126,7 +132,13 @@ impl App {
         self.win = None;
         self.drag = None;
         self.last_click = None;
+        self.new_btn_down = false;
         self.scene_dirty = true;
+    }
+
+    fn on_new_btn(&self, x: i32, y: i32) -> bool {
+        // The whole height of the status bar counts, for fingers.
+        self.new_btn.is_some_and(|r| x >= r.x && x < r.x + r.w && y >= self.layout.table_h && y < self.layout.h)
     }
 
     fn auto_play(&mut self) {
@@ -145,6 +157,11 @@ impl App {
     pub fn mouse_down(&mut self, x: i32, y: i32, b: Button) {
         if self.win.is_some() {
             self.new_game(self.game.draw_three);
+            return;
+        }
+        if b == Button::Left && self.drag.is_none() && self.on_new_btn(x, y) {
+            self.new_btn_down = true;
+            self.status_dirty = true;
             return;
         }
         if b == Button::Right {
@@ -199,6 +216,14 @@ impl App {
 
     pub fn mouse_up(&mut self, x: i32, y: i32, b: Button) {
         if b != Button::Left {
+            return;
+        }
+        if self.new_btn_down {
+            self.new_btn_down = false;
+            self.status_dirty = true;
+            if self.on_new_btn(x, y) {
+                self.new_game(self.game.draw_three);
+            }
             return;
         }
         let Some(d) = self.drag.take() else { return };
@@ -369,18 +394,44 @@ impl App {
         self.scene.fill_rect(0, y0, l.w, l.status_h, 0xC0_C0_C0);
         self.scene.fill_rect(0, y0, l.w, fs.max(1), 0xFF_FF_FF);
         let ty = y0 + 2 * fs + (l.status_h - 2 * fs - 7 * fs) / 2;
-        let left = if self.game.won() {
-            format!("You win!  Score: {}  Time: {}", self.game.score(), self.game.elapsed())
+        let (score, time) = (self.game.score(), self.game.elapsed());
+        let full = if self.game.won() {
+            format!("You win!  Score: {score}  Time: {time}")
         } else {
-            format!("Score: {}   Time: {}", self.game.score(), self.game.elapsed())
+            format!("Score: {score}   Time: {time}")
         };
+        let short = format!("Score:{score} Time:{time}");
+        let pad = 4 * fs;
+        let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
+        // The button always shows; the text shrinks to make room for it.
+        let fits = |left: &str, label: &str| pad + text_width(left, fs) + 4 * fs + btn_w(label) <= l.w - pad;
+        let (left, label) = [(&full, "New Game"), (&full, "New"), (&short, "New")]
+            .into_iter()
+            .find(|(t, b)| fits(t, b))
+            .unwrap_or((&short, "New"));
+        self.scene.text(pad, ty, fs, 0, left);
+
+        // A bevelled button at the right end of the bar.
+        let (bw, by, bh) = (btn_w(label), y0 + 2 * fs, l.status_h - 3 * fs);
+        let bx = l.w - pad - bw;
+        let down = self.new_btn_down;
+        let (hi, lo) = if down { (0x80_80_80, 0xFF_FF_FF) } else { (0xFF_FF_FF, 0x80_80_80) };
+        self.scene.fill_rect(bx - fs, by - fs, bw + 2 * fs, bh + 2 * fs, 0x00_00_00);
+        self.scene.fill_rect(bx, by, bw, bh, 0xC0_C0_C0);
+        self.scene.fill_rect(bx, by, bw, fs, hi);
+        self.scene.fill_rect(bx, by, fs, bh, hi);
+        self.scene.fill_rect(bx, by + bh - fs, bw, fs, lo);
+        self.scene.fill_rect(bx + bw - fs, by, fs, bh, lo);
+        let shift = if down { fs } else { 0 };
+        self.scene.text(bx + 4 * fs + shift, ty + shift, fs, 0, label);
+        self.new_btn = Some(Rect { x: bx - fs, y: by - fs, w: bw + 2 * fs, h: bh + 2 * fs });
+
         let mode = if self.game.draw_three { "Draw 3" } else { "Draw 1" };
         let right = format!("{mode}  |  F2 New  F3 Draw 1/3  Ctrl+Z Undo");
-        let pad = 4 * fs;
-        self.scene.text(pad, ty, fs, 0, &left);
         let rw = text_width(&right, fs);
-        if pad + text_width(&left, fs) + 8 * fs + rw <= l.w - pad {
-            self.scene.text(l.w - pad - rw, ty, fs, 0x30_30_30, &right);
+        let rx = bx - fs - 4 * fs - rw;
+        if pad + text_width(left, fs) + 8 * fs <= rx {
+            self.scene.text(rx, ty, fs, 0x30_30_30, &right);
         }
     }
 
@@ -492,5 +543,29 @@ mod tests {
         save(app.frame().0, "win_done");
         app.mouse_down(10, 10, Button::Left);
         assert!(app.win.is_none() && !app.game.won());
+    }
+
+    #[test]
+    fn new_game_button() {
+        for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0), (400, 320, 1.0)] {
+            let mut app = App::new(w, h, scale);
+            app.frame();
+            let r = app.new_btn.expect("button drawn");
+            assert!(r.x >= 0 && r.x + r.w <= w, "{w}x{h}: {r:?}");
+            app.game.draw();
+            let before = app.game.s.stock.len();
+            let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+            // Pressing only sinks the button; letting go elsewhere does nothing.
+            app.mouse_down(x, y, Button::Left);
+            assert!(app.new_btn_down);
+            save(app.frame().0, "button_down");
+            app.mouse_up(x, 10, Button::Left);
+            assert_eq!(app.game.s.stock.len(), before);
+            // A full click deals again.
+            app.mouse_down(x, y, Button::Left);
+            app.mouse_up(x, y, Button::Left);
+            assert!(app.game.s.waste.is_empty() && app.game.s.stock.len() == 24);
+            save(app.frame().0, &format!("button_{w}x{h}"));
+        }
     }
 }
