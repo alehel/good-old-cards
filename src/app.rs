@@ -679,13 +679,29 @@ impl App {
         }
     }
 
+    /// Where the win banner goes and its text size: as big as 1.5 times the
+    /// status bar text, but small enough to fit on the table (phones in
+    /// portrait are narrow).
+    fn banner_rect(l: &Layout, lines: &[&str]) -> (Rect, i32) {
+        let size = |s: i32| {
+            let tw = lines.iter().map(|t| text_width(t, s)).max().unwrap_or(0);
+            (tw + 16 * s, lines.len() as i32 * 10 * s + 10 * s)
+        };
+        let mut s = (l.fs * 3 / 2).max(1);
+        while s > 1 && {
+            let (bw, bh) = size(s);
+            bw + s > l.w - 2 * l.fs || bh + s > l.table_h - 2 * l.fs
+        } {
+            s -= 1;
+        }
+        let (bw, bh) = size(s);
+        (Rect { x: (l.w - bw) / 2, y: (l.table_h - bh) / 2, w: bw, h: bh }, s)
+    }
+
     fn draw_banner(&mut self) {
         let l = &self.layout;
-        let s = (l.fs * 3 / 2).max(1);
         let lines = ["Congratulations, you win!", "", "Click or press F2 to deal again."];
-        let tw = lines.iter().map(|t| text_width(t, s)).max().unwrap_or(0);
-        let (bw, bh) = (tw + 16 * s, lines.len() as i32 * 10 * s + 10 * s);
-        let (bx, by) = ((l.w - bw) / 2, (l.table_h - bh) / 2);
+        let (Rect { x: bx, y: by, w: bw, h: bh }, s) = Self::banner_rect(l, &lines);
         self.damage.add(Rect { x: bx, y: by, w: bw + s, h: bh + s });
         let c = &mut self.canvas;
         c.fill_rect(bx + s, by + s, bw, bh, 0x00_00_00);
@@ -787,6 +803,19 @@ mod tests {
         save(app.frame().0, "win_done");
         app.mouse_down(10, 10, Button::Left);
         assert!(app.win.is_none() && !app.game.won());
+    }
+
+    #[test]
+    fn win_banner_fits_the_table() {
+        let lines = ["Congratulations, you win!", "", "Click or press F2 to deal again."];
+        for (w, h, scale) in [(820, 640, 1.0), (1080, 2200, 3.0), (400, 320, 1.0), (2560, 1440, 2.0)] {
+            let l = Layout::new(w, h, scale, Kind::Klondike);
+            let (r, s) = App::banner_rect(&l, &lines);
+            assert!(r.x >= 0 && r.y >= 0 && r.x + r.w + s <= w && r.y + r.h + s <= l.table_h, "{w}x{h}: {r:?}");
+        }
+        // Big windows keep the big text.
+        let l = Layout::new(820, 640, 1.0, Kind::Klondike);
+        assert_eq!(App::banner_rect(&l, &lines).1, (l.fs * 3 / 2).max(1));
     }
 
     fn button(app: &App, b: Btn) -> (i32, i32) {
