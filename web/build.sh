@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Build the browser version into dist/ (a static site: index.html + JS + wasm).
+# The site root shows the game menu; each game also gets its own page
+# (dist/klondike/index.html, ...) so it can be bookmarked. All pages load the
+# same JS and wasm, and the game reads the address to pick what to show.
 # Needs: rustup target add wasm32-unknown-unknown
 #        cargo install wasm-bindgen-cli --version <same as wasm-bindgen in Cargo.lock>
 # Optional: wasm-opt (from binaryen) to shrink the .wasm further.
@@ -20,4 +23,11 @@ if command -v wasm-opt >/dev/null; then
   fi
 fi
 cp web/index.html dist/
-ls -l dist
+for game in klondike:Klondike freecell:FreeCell spider:Spider yukon:Yukon; do
+  slug=${game%%:*} name=${game#*:}
+  mkdir -p "dist/$slug"
+  sed -e "s|<title>Good Old Cards</title>|<title>$name Solitaire</title>|" \
+      -e 's|"./good-old-cards.js"|"../good-old-cards.js"|' \
+      web/index.html > "dist/$slug/index.html"
+done
+ls -lR dist

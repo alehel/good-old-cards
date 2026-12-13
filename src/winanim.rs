@@ -31,8 +31,8 @@ pub struct WinAnim {
 }
 
 impl WinAnim {
-    pub fn new(now: Instant) -> Self {
-        WinAnim { next_f: 3, cur: None, last: now, next_tick: now + FRAME, done: false }
+    pub fn new(now: Instant, foundations: usize) -> Self {
+        WinAnim { next_f: foundations.saturating_sub(1), cur: None, last: now, next_tick: now + FRAME, done: false }
     }
 
     /// Advance to `now`, stamping cards onto `canvas`. Returns the area that
@@ -77,11 +77,12 @@ impl WinAnim {
     }
 
     fn launch(&mut self, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng, s: f32) -> bool {
-        for k in 0..4 {
-            let f = (self.next_f + 4 - k) % 4;
+        let n = g.s.foundations.len();
+        for k in 0..n {
+            let f = (self.next_f + n - k) % n;
             let Some(card) = g.s.foundations[f].pop() else { continue };
             // Kings leave right to left, then queens, and so on.
-            self.next_f = (f + 3) % 4;
+            self.next_f = (f + n - 1) % n;
             let (x, y) = l.slot(Pile::Foundation(f));
             canvas.blit(&art.slot, x, y, l.table_h);
             if let Some(&under) = g.s.foundations[f].last() {

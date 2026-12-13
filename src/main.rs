@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Good Old Cards: classic Klondike solitaire.
+//! Good Old Cards: classic solitaire games (Klondike, FreeCell, Spider and
+//! Yukon) behind a small game menu.
 //!
 //! The window is driven by winit and painted with softbuffer (a plain CPU
 //! framebuffer), so there is no GPU context, no async runtime and no busy
@@ -12,6 +13,7 @@ mod art;
 mod font;
 mod game;
 mod layout;
+mod platform;
 mod render;
 mod winanim;
 
@@ -46,6 +48,19 @@ impl Shell {
     fn redraw(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    /// Follow the player between the menu and the games: keep the address
+    /// bar (web) or the settings file (desktop) and the title in step.
+    fn sync(&mut self) {
+        let Some(app) = self.app.as_mut() else { return };
+        if let Some(kind) = app.take_nav() {
+            platform::remember(kind);
+            if let Some(w) = &self.window {
+                platform::set_title(w, &app.title());
+            }
+            self.redraw();
         }
     }
 
@@ -120,7 +135,8 @@ impl ApplicationHandler for Shell {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Solitaire");
+        let start = platform::start_game();
+        let attrs = Window::default_attributes();
         #[cfg(not(target_arch = "wasm32"))]
         let attrs = attrs
             .with_inner_size(winit::dpi::LogicalSize::new(820.0, 640.0))
@@ -136,7 +152,10 @@ impl ApplicationHandler for Shell {
         let context = softbuffer::Context::new(window.clone()).expect("failed to create display context");
         self.surface = Some(softbuffer::Surface::new(&context, window.clone()).expect("failed to create surface"));
         let size = window.inner_size();
-        self.app = Some(App::new(size.width as i32, size.height as i32, window.scale_factor()));
+        let app = App::new(size.width as i32, size.height as i32, window.scale_factor(), start);
+        platform::set_title(&window, &app.title());
+        platform::watch_history(window.clone());
+        self.app = Some(app);
         self.window = Some(window);
     }
 
@@ -152,7 +171,16 @@ impl ApplicationHandler for Shell {
         let Some(app) = self.app.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => self.present(),
+            WindowEvent::RedrawRequested => {
+                // The browser's back or forward button.
+                if let Some(kind) = platform::history_changed() {
+                    app.show(kind);
+                    if let Some(w) = &self.window {
+                        platform::set_title(w, &app.title());
+                    }
+                }
+                self.present();
+            }
             WindowEvent::Resized(size) => {
                 let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 app.resize(size.width as i32, size.height as i32, scale);
@@ -209,12 +237,15 @@ impl ApplicationHandler for Shell {
                 let cmd = self.mods.control_key() || self.mods.super_key();
                 let action = match event.logical_key.as_ref() {
                     Key::Named(NamedKey::F2) => Action::NewGame,
-                    Key::Named(NamedKey::F3) => Action::ToggleDraw,
+                    Key::Named(NamedKey::F3) => Action::NextMode,
                     Key::Named(NamedKey::Escape) => Action::Cancel,
                     Key::Named(NamedKey::Backspace) => Action::Undo,
                     Key::Character(c) if cmd && c.eq_ignore_ascii_case("z") => Action::Undo,
                     Key::Character(c) if cmd && c.eq_ignore_ascii_case("n") => Action::NewGame,
                     Key::Character(c) if c.eq_ignore_ascii_case("a") => Action::AutoPlay,
+                    Key::Character(c) if matches!(c, "1" | "2" | "3" | "4") => {
+                        Action::Pick(c.parse::<usize>().unwrap() - 1)
+                    }
                     _ => return,
                 };
                 app.action(action);
@@ -222,6 +253,7 @@ impl ApplicationHandler for Shell {
             }
             _ => {}
         }
+        self.sync();
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {

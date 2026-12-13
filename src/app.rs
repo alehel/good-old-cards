@@ -5,7 +5,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 use crate::art::{CardArt, FELT};
-use crate::game::{Card, Game, Pile, Rng};
+use crate::game::{Card, Game, Kind, Pile, Rng};
 use crate::layout::{Layout, Placed};
 use crate::render::{diff_bbox, text_width, Damage, Img, Rect};
 use crate::winanim::WinAnim;
@@ -13,15 +13,26 @@ use crate::winanim::WinAnim;
 pub enum Action {
     NewGame,
     Undo,
-    ToggleDraw,
+    /// Switch the game's option (draw 1/3, Spider suits); starts a new game.
+    NextMode,
     AutoPlay,
+    /// Cancel a drag; otherwise go to the menu, or back from it.
     Cancel,
+    /// Pick the n-th game on the menu.
+    Pick(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Button {
     Left,
     Right,
+}
+
+/// The buttons in the status bar.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Btn {
+    New,
+    Games,
 }
 
 struct Drag {
@@ -38,12 +49,26 @@ struct Drag {
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+const GREY: u32 = 0xC0_C0_C0;
 
 pub struct App {
     pub layout: Layout,
+    scale: f64,
     art: CardArt,
     game: Game,
     rng: Rng,
+    /// The option last used for each game, as in `Kind::ALL`.
+    modes: [u8; 4],
+    /// The game picker is showing.
+    menu: bool,
+    /// A game has been picked since start-up (so the menu can go back to it).
+    picked: bool,
+    /// Menu entries as last drawn, and the one held down.
+    menu_btns: Vec<(Kind, Rect)>,
+    menu_down: Option<usize>,
+    /// Set when the player switches between the menu and a game, for the
+    /// shell to update the address bar or settings.
+    nav: Option<Option<Kind>>,
     /// Everything except the cards being dragged.
     scene: Img,
     /// What gets presented. Persistent so the win animation can leave trails.
@@ -59,23 +84,34 @@ pub struct App {
     drag_drawn: Option<Rect>,
     /// Parts of the canvas changed since the last `frame()`.
     damage: Damage,
-    /// The "New Game" button in the status bar, as last drawn.
-    new_btn: Option<Rect>,
-    /// The button is held down (it acts on release, like a real button).
-    new_btn_down: bool,
+    /// The status-bar buttons, as last drawn.
+    buttons: Vec<(Btn, Rect)>,
+    /// A button held down (they act on release, like real buttons).
+    btn_down: Option<Btn>,
+    /// A message shown in the status bar until the next click.
+    notice: Option<&'static str>,
 }
 
 impl App {
-    pub fn new(w: i32, h: i32, scale: f64) -> Self {
-        let layout = Layout::new(w, h, scale);
+    /// Start on `kind`, or on the game menu.
+    pub fn new(w: i32, h: i32, scale: f64, kind: Option<Kind>) -> Self {
+        let k = kind.unwrap_or(Kind::Klondike);
+        let layout = Layout::new(w, h, scale, k);
         let mut rng = Rng::from_time();
-        // Draw three, like the classic default.
-        let game = Game::new(true, &mut rng);
+        let modes = Kind::ALL.map(|k| k.modes()[0]);
+        let game = Game::new(k, k.modes()[0], &mut rng);
         App {
             art: CardArt::new(layout.cw, layout.ch),
             layout,
+            scale,
             game,
             rng,
+            modes,
+            menu: kind.is_none(),
+            picked: kind.is_some(),
+            menu_btns: Vec::new(),
+            menu_down: None,
+            nav: None,
             scene: Img::new(w, h, 0),
             canvas: Img::new(w, h, 0),
             placed: Vec::new(),
@@ -87,19 +123,40 @@ impl App {
             canvas_dirty: true,
             drag_drawn: None,
             damage: Damage::Full,
-            new_btn: None,
-            new_btn_down: false,
+            buttons: Vec::new(),
+            btn_down: None,
+            notice: None,
+        }
+    }
+
+    fn mode_of(&self, k: Kind) -> u8 {
+        self.modes[Kind::ALL.iter().position(|&x| x == k).unwrap()]
+    }
+
+    /// The game on screen, or `None` for the menu.
+    pub fn current(&self) -> Option<Kind> {
+        (!self.menu).then_some(self.game.kind)
+    }
+
+    /// What the player switched to since the last call, if anything.
+    pub fn take_nav(&mut self) -> Option<Option<Kind>> {
+        self.nav.take()
+    }
+
+    pub fn title(&self) -> String {
+        match self.current() {
+            Some(k) => format!("{} Solitaire", k.name()),
+            None => "Good Old Cards".into(),
         }
     }
 
     pub fn resize(&mut self, w: i32, h: i32, scale: f64) {
-        if w == self.layout.w && h == self.layout.h && Layout::new(w, h, scale).fs == self.layout.fs {
+        let same_fs = Layout::new(w, h, scale, self.game.kind).fs == self.layout.fs;
+        if w == self.layout.w && h == self.layout.h && same_fs {
             return;
         }
-        self.layout = Layout::new(w, h, scale);
-        if self.layout.cw != self.art.w || self.layout.ch != self.art.h {
-            self.art = CardArt::new(self.layout.cw, self.layout.ch);
-        }
+        self.scale = scale;
+        self.set_layout(w, h);
         self.scene.resize(w, h);
         self.canvas.resize(w, h);
         self.drag = None;
@@ -107,12 +164,64 @@ impl App {
         self.damage = Damage::Full;
     }
 
+    fn set_layout(&mut self, w: i32, h: i32) {
+        self.layout = Layout::new(w, h, self.scale, self.game.kind);
+        if self.layout.cw != self.art.w || self.layout.ch != self.art.h {
+            self.art = CardArt::new(self.layout.cw, self.layout.ch);
+        }
+    }
+
+    /// Switch to a game or the menu without reporting it back (for the
+    /// browser's back and forward buttons).
+    pub fn show(&mut self, kind: Option<Kind>) {
+        self.drag = None;
+        self.win = None;
+        self.menu_down = None;
+        self.btn_down = None;
+        self.notice = None;
+        match kind {
+            None => self.menu = true,
+            Some(k) => {
+                self.menu = false;
+                self.picked = true;
+                // Coming back to the game in progress carries on with it.
+                if k != self.game.kind || self.game.won() {
+                    self.game = Game::new(k, self.mode_of(k), &mut self.rng);
+                    self.last_click = None;
+                }
+                let (w, h) = (self.layout.w, self.layout.h);
+                self.set_layout(w, h);
+            }
+        }
+        self.scene_dirty = true;
+        self.damage = Damage::Full;
+    }
+
+    fn navigate(&mut self, kind: Option<Kind>) {
+        self.show(kind);
+        self.nav = Some(kind);
+    }
+
     // ------------------------------------------------------------- input ---
 
     pub fn action(&mut self, a: Action) {
+        if self.menu {
+            match a {
+                Action::Pick(i) if i < Kind::ALL.len() => self.navigate(Some(Kind::ALL[i])),
+                Action::Cancel if self.picked => self.navigate(Some(self.game.kind)),
+                _ => {}
+            }
+            return;
+        }
         match a {
-            Action::NewGame => self.new_game(self.game.draw_three),
-            Action::ToggleDraw => self.new_game(!self.game.draw_three),
+            Action::NewGame => self.new_game(),
+            Action::NextMode => {
+                let k = self.game.kind;
+                let modes = k.modes();
+                let next = modes[(modes.iter().position(|&m| m == self.game.mode).unwrap_or(0) + 1) % modes.len()];
+                self.modes[Kind::ALL.iter().position(|&x| x == k).unwrap()] = next;
+                self.new_game();
+            }
             Action::Undo => {
                 if self.drag.is_none() && self.game.undo() {
                     self.scene_dirty = true;
@@ -120,25 +229,37 @@ impl App {
             }
             Action::AutoPlay => self.auto_play(),
             Action::Cancel => {
-                if self.drag.take().is_some_and(|d| d.active) {
-                    self.scene_dirty = true;
+                match self.drag.take() {
+                    Some(d) if d.active => self.scene_dirty = true,
+                    Some(_) => {}
+                    None => self.navigate(None),
                 }
             }
+            Action::Pick(_) => {}
         }
     }
 
-    fn new_game(&mut self, draw_three: bool) {
-        self.game = Game::new(draw_three, &mut self.rng);
+    fn new_game(&mut self) {
+        let k = self.game.kind;
+        self.game = Game::new(k, self.mode_of(k), &mut self.rng);
         self.win = None;
         self.drag = None;
         self.last_click = None;
-        self.new_btn_down = false;
+        self.btn_down = None;
+        self.notice = None;
         self.scene_dirty = true;
     }
 
-    fn on_new_btn(&self, x: i32, y: i32) -> bool {
+    fn btn_at(&self, x: i32, y: i32) -> Option<Btn> {
         // The whole height of the status bar counts, for fingers.
-        self.new_btn.is_some_and(|r| x >= r.x && x < r.x + r.w && y >= self.layout.table_h && y < self.layout.h)
+        if y < self.layout.table_h || y >= self.layout.h {
+            return None;
+        }
+        self.buttons.iter().find(|(_, r)| x >= r.x && x < r.x + r.w).map(|&(b, _)| b)
+    }
+
+    fn menu_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.menu_btns.iter().position(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
     }
 
     fn auto_play(&mut self) {
@@ -150,17 +271,34 @@ impl App {
     fn after_move(&mut self) {
         self.scene_dirty = true;
         if self.game.won() && self.win.is_none() {
-            self.win = Some(WinAnim::new(Instant::now()));
+            self.win = Some(WinAnim::new(Instant::now(), self.game.s.foundations.len()));
         }
     }
 
     pub fn mouse_down(&mut self, x: i32, y: i32, b: Button) {
-        if self.win.is_some() {
-            self.new_game(self.game.draw_three);
+        if self.menu {
+            if b == Button::Left {
+                self.menu_down = self.menu_at(x, y);
+                self.scene_dirty |= self.menu_down.is_some();
+            }
             return;
         }
-        if b == Button::Left && self.drag.is_none() && self.on_new_btn(x, y) {
-            self.new_btn_down = true;
+        if self.notice.take().is_some() {
+            self.status_dirty = true;
+        }
+        if self.win.is_some() {
+            if self.btn_at(x, y) == Some(Btn::Games) {
+                self.btn_down = Some(Btn::Games);
+                self.status_dirty = true;
+            } else {
+                self.new_game();
+            }
+            return;
+        }
+        if b == Button::Left && self.drag.is_none()
+            && let Some(btn) = self.btn_at(x, y)
+        {
+            self.btn_down = Some(btn);
             self.status_dirty = true;
             return;
         }
@@ -192,6 +330,9 @@ impl App {
             Some(Pile::Stock) => {
                 if self.game.draw() {
                     self.after_move();
+                } else if let Some(why) = self.game.draw_blocked() {
+                    self.notice = Some(why);
+                    self.status_dirty = true;
                 }
             }
             Some(Pile::Tableau(t))
@@ -218,11 +359,23 @@ impl App {
         if b != Button::Left {
             return;
         }
-        if self.new_btn_down {
-            self.new_btn_down = false;
+        if self.menu {
+            if let Some(i) = self.menu_down.take() {
+                self.scene_dirty = true;
+                if self.menu_at(x, y) == Some(i) {
+                    let k = self.menu_btns[i].0;
+                    self.navigate(Some(k));
+                }
+            }
+            return;
+        }
+        if let Some(btn) = self.btn_down.take() {
             self.status_dirty = true;
-            if self.on_new_btn(x, y) {
-                self.new_game(self.game.draw_three);
+            if self.btn_at(x, y) == Some(btn) {
+                match btn {
+                    Btn::New => self.new_game(),
+                    Btn::Games => self.navigate(None),
+                }
             }
             return;
         }
@@ -236,14 +389,15 @@ impl App {
             self.last_click = None;
             return;
         }
-        // A click on a face-up card: double-click sends it home.
+        // A click on a face-up card: double-click sends it home (or to the
+        // best place the game knows).
         let now = Instant::now();
         let double = self
             .last_click
             .is_some_and(|(t, p, i)| p == d.from && i == d.idx && now.duration_since(t) < DOUBLE_CLICK);
         if double {
             self.last_click = None;
-            if d.idx + 1 == self.game.s.pile(d.from).len() && self.game.to_foundation(d.from) {
+            if self.game.quick_move(d.from, d.idx) {
                 self.after_move();
             }
         } else {
@@ -255,8 +409,10 @@ impl App {
     fn drop_target(&self, d: &Drag, x: i32, y: i32) -> Option<Pile> {
         let l = &self.layout;
         let (dx, dy) = (x - d.gx, y - d.gy);
-        let piles = (0..7).map(Pile::Tableau).chain((0..4).map(Pile::Foundation));
-        piles
+        self.game
+            .kind
+            .piles()
+            .into_iter()
             .filter(|&p| p != d.from && self.game.can_drop(&d.cards, p))
             .filter_map(|p| {
                 let (px, mut py) = l.slot(p);
@@ -275,6 +431,9 @@ impl App {
 
     /// When the event loop should wake us next, if ever.
     pub fn next_wakeup(&self) -> Option<Instant> {
+        if self.menu {
+            return None;
+        }
         if let Some(w) = &self.win {
             return (!w.done).then_some(w.next_tick);
         }
@@ -284,6 +443,9 @@ impl App {
 
     /// Called when a wakeup is due. Returns true if a redraw is needed.
     pub fn on_timer(&mut self, now: Instant) -> bool {
+        if self.menu {
+            return false;
+        }
         if let Some(w) = self.win.as_mut() {
             if self.canvas_dirty || self.scene_dirty {
                 return true;
@@ -311,11 +473,15 @@ impl App {
     /// Compose the frame to present, and report which parts of it changed.
     pub fn frame(&mut self) -> (&Img, Damage) {
         if self.scene_dirty {
-            self.render_scene();
+            if self.menu {
+                self.render_menu();
+            } else {
+                self.render_scene();
+            }
             self.scene_dirty = false;
             self.status_dirty = false;
             self.canvas_dirty = true;
-        } else if self.status_dirty && self.win.is_none() {
+        } else if self.status_dirty && !self.menu {
             self.render_status();
             self.status_dirty = false;
             let l = &self.layout;
@@ -365,12 +531,11 @@ impl App {
     fn render_scene(&mut self) {
         let l = &self.layout;
         self.scene.fill_rect(0, 0, l.w, l.table_h, FELT);
-        for p in [Pile::Waste].into_iter().chain((0..4).map(Pile::Foundation)).chain((0..7).map(Pile::Tableau)) {
+        for p in self.game.kind.piles() {
             let (x, y) = l.slot(p);
-            self.scene.blit(&self.art.slot, x, y, l.table_h);
+            let art = if p == Pile::Stock { &self.art.stock_slot } else { &self.art.slot };
+            self.scene.blit(art, x, y, l.table_h);
         }
-        let (sx, sy) = l.slot(Pile::Stock);
-        self.scene.blit(&self.art.stock_slot, sx, sy, l.table_h);
 
         l.place(&self.game, &mut self.placed);
         let skip = self.drag.as_ref().filter(|d| d.active).map(|d| (d.from, d.idx));
@@ -379,8 +544,7 @@ impl App {
                 continue;
             }
             // Only the top few cards of a squared-up pile can be seen.
-            let len = self.game.s.pile(p.pile).len();
-            if matches!(p.pile, Pile::Stock | Pile::Foundation(_) | Pile::Waste) && p.idx + 4 < len {
+            if l.covered(p, self.game.s.pile(p.pile).len()) {
                 continue;
             }
             self.scene.blit(self.art.get(p.card), p.x, p.y, l.table_h);
@@ -388,50 +552,130 @@ impl App {
         self.render_status();
     }
 
+    /// A bevelled grey button, pressed in when `down`.
+    fn bevel(img: &mut Img, r: Rect, b: i32, down: bool) {
+        let (hi, lo) = if down { (0x80_80_80, 0xFF_FF_FF) } else { (0xFF_FF_FF, 0x80_80_80) };
+        img.fill_rect(r.x - b, r.y - b, r.w + 2 * b, r.h + 2 * b, 0x00_00_00);
+        img.fill_rect(r.x, r.y, r.w, r.h, GREY);
+        img.fill_rect(r.x, r.y, r.w, b, hi);
+        img.fill_rect(r.x, r.y, b, r.h, hi);
+        img.fill_rect(r.x, r.y + r.h - b, r.w, b, lo);
+        img.fill_rect(r.x + r.w - b, r.y, b, r.h, lo);
+    }
+
     fn render_status(&mut self) {
         let l = &self.layout;
         let (y0, fs) = (l.table_h, l.fs);
-        self.scene.fill_rect(0, y0, l.w, l.status_h, 0xC0_C0_C0);
+        self.scene.fill_rect(0, y0, l.w, l.status_h, GREY);
         self.scene.fill_rect(0, y0, l.w, fs.max(1), 0xFF_FF_FF);
         let ty = y0 + 2 * fs + (l.status_h - 2 * fs - 7 * fs) / 2;
-        let (score, time) = (self.game.score(), self.game.elapsed());
-        let full = if self.game.won() {
-            format!("You win!  Score: {score}  Time: {time}")
-        } else {
-            format!("Score: {score}   Time: {time}")
+        let g = &self.game;
+        let (score, time) = (g.score(), g.elapsed());
+        let (word, n) = if g.kind.has_score() { ("Score", score) } else { ("Moves", g.s.moves as i32) };
+        let full = match self.notice {
+            Some(n) => n.to_string(),
+            None if g.won() => format!("You win!  {word}: {n}  Time: {time}"),
+            None => format!("{word}: {n}   Time: {time}"),
         };
-        let short = format!("Score:{score} Time:{time}");
+        let short = format!("{word}:{n} Time:{time}");
+        let tiny = format!("{n}  {time}s");
         let pad = 4 * fs;
         let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
-        // The button always shows; the text shrinks to make room for it.
-        let fits = |left: &str, label: &str| pad + text_width(left, fs) + 4 * fs + btn_w(label) <= l.w - pad;
-        let (left, label) = [(&full, "New Game"), (&full, "New"), (&short, "New")]
+        // The buttons always show; the text shrinks to make room for them.
+        let fits = |left: &str, new: &str| pad + text_width(left, fs) + 4 * fs + btn_w(new) + 3 * fs + btn_w("Games") <= l.w - pad;
+        let (left, label) = [(&full, "New Game"), (&full, "New"), (&short, "New"), (&tiny, "New")]
             .into_iter()
             .find(|(t, b)| fits(t, b))
-            .unwrap_or((&short, "New"));
+            .unwrap_or((&tiny, "New"));
         self.scene.text(pad, ty, fs, 0, left);
 
-        // A bevelled button at the right end of the bar.
-        let (bw, by, bh) = (btn_w(label), y0 + 2 * fs, l.status_h - 3 * fs);
-        let bx = l.w - pad - bw;
-        let down = self.new_btn_down;
-        let (hi, lo) = if down { (0x80_80_80, 0xFF_FF_FF) } else { (0xFF_FF_FF, 0x80_80_80) };
-        self.scene.fill_rect(bx - fs, by - fs, bw + 2 * fs, bh + 2 * fs, 0x00_00_00);
-        self.scene.fill_rect(bx, by, bw, bh, 0xC0_C0_C0);
-        self.scene.fill_rect(bx, by, bw, fs, hi);
-        self.scene.fill_rect(bx, by, fs, bh, hi);
-        self.scene.fill_rect(bx, by + bh - fs, bw, fs, lo);
-        self.scene.fill_rect(bx + bw - fs, by, fs, bh, lo);
-        let shift = if down { fs } else { 0 };
-        self.scene.text(bx + 4 * fs + shift, ty + shift, fs, 0, label);
-        self.new_btn = Some(Rect { x: bx - fs, y: by - fs, w: bw + 2 * fs, h: bh + 2 * fs });
+        // Bevelled buttons at the right end of the bar.
+        let (by, bh) = (y0 + 2 * fs, l.status_h - 3 * fs);
+        let mut right_x = l.w - pad;
+        self.buttons.clear();
+        for (btn, text) in [(Btn::New, label), (Btn::Games, "Games")] {
+            let bw = btn_w(text);
+            let bx = right_x - bw;
+            let down = self.btn_down == Some(btn);
+            let r = Rect { x: bx, y: by, w: bw, h: bh };
+            Self::bevel(&mut self.scene, r, fs, down);
+            let shift = if down { fs } else { 0 };
+            self.scene.text(bx + 4 * fs + shift, ty + shift, fs, 0, text);
+            self.buttons.push((btn, Rect { x: bx - fs, y: by - fs, w: bw + 2 * fs, h: bh + 2 * fs }));
+            right_x = bx - 3 * fs;
+        }
 
-        let mode = if self.game.draw_three { "Draw 3" } else { "Draw 1" };
-        let right = format!("{mode}  |  F2 New  F3 Draw 1/3  Ctrl+Z Undo");
+        let k = g.kind;
+        let hint = match k {
+            Kind::Klondike => "  |  F2 New  F3 Draw 1/3  Ctrl+Z Undo",
+            Kind::Spider => "  |  F2 New  F3 Suits  Ctrl+Z Undo",
+            _ => "F2 New  Ctrl+Z Undo  Esc Games",
+        };
+        let right = format!("{}{hint}", k.mode_label(g.mode));
         let rw = text_width(&right, fs);
-        let rx = bx - fs - 4 * fs - rw;
+        let rx = right_x - 3 * fs - rw;
         if pad + text_width(left, fs) + 8 * fs <= rx {
             self.scene.text(rx, ty, fs, 0x30_30_30, &right);
+        }
+    }
+
+    /// The game picker: a title, a fan of aces and a button per game.
+    fn render_menu(&mut self) {
+        let (w, h) = (self.layout.w, self.layout.h);
+        self.scene.fill_rect(0, 0, w, h, FELT);
+        let title = "Good Old Cards";
+        let hint = if self.picked { "Click a game, press 1-4, or Esc to go back" } else { "Click a game or press 1-4" };
+        let names = Kind::ALL.map(|k| format!("{}  {}", Kind::ALL.iter().position(|&x| x == k).unwrap() + 1, k.name()));
+        // Pick the biggest text unit `u` that fits the window.
+        let content_w = |u: i32| {
+            let name = names.iter().map(|n| text_width(n, 2 * u)).max().unwrap_or(0);
+            let blurb = Kind::ALL.iter().map(|k| text_width(k.blurb(), u)).max().unwrap_or(0);
+            name.max(blurb) + 12 * u
+        };
+        let bh = |u: i32| 34 * u;
+        let gap = |u: i32| 5 * u;
+        let height = |u: i32| 21 * u + 10 * u + 4 * bh(u) + 3 * gap(u) + 10 * u + 7 * u;
+        let mut u = self.layout.fs.max(1);
+        while u > 1 && (content_w(u) + 8 * u > w || height(u) + 8 * u > h || text_width(title, 3 * u) + 4 * u > w) {
+            u -= 1;
+        }
+        // Four aces fanned under the title, when there is room.
+        let (cw, ch) = (self.art.w, self.art.h);
+        let cards_h = if height(u) + ch + 18 * u <= h && 4 * cw <= w { ch + 10 * u } else { 0 };
+        let mut y = ((h - height(u) - cards_h) / 2).max(u);
+
+        let tw = text_width(title, 3 * u);
+        self.scene.text((w - tw) / 2 + u, y + u, 3 * u, 0x00_30_00, title);
+        self.scene.text((w - tw) / 2, y, 3 * u, 0xFF_FF_FF, title);
+        y += 21 * u + 10 * u;
+
+        if cards_h > 0 {
+            let step = cw * 2 / 5;
+            let x0 = (w - (cw + 3 * step)) / 2;
+            for (i, suit) in [3u8, 2, 0, 1].into_iter().enumerate() {
+                let c = Card { suit, rank: 1, up: true };
+                self.scene.blit(self.art.get(c), x0 + i as i32 * step, y, h);
+            }
+            y += cards_h;
+        }
+
+        let bw = (content_w(u) * 5 / 4).min(w - 8 * u).max(content_w(u));
+        let bx = (w - bw) / 2;
+        self.menu_btns.clear();
+        for (i, k) in Kind::ALL.into_iter().enumerate() {
+            let r = Rect { x: bx, y, w: bw, h: bh(u) };
+            let down = self.menu_down == Some(i);
+            Self::bevel(&mut self.scene, r, u, down);
+            let s = if down { u } else { 0 };
+            self.scene.text(bx + 6 * u + s, y + 5 * u + s, 2 * u, 0, &names[i]);
+            self.scene.text(bx + 6 * u + s, y + 23 * u + s, u, 0x30_30_30, k.blurb());
+            self.menu_btns.push((k, Rect { x: r.x - u, y: r.y - u, w: r.w + 2 * u, h: r.h + 2 * u }));
+            y += bh(u) + gap(u);
+        }
+        y += 10 * u - gap(u);
+        let hw = text_width(hint, u);
+        if hw <= w {
+            self.scene.text((w - hw) / 2, y, u, 0xFF_FF_FF, hint);
         }
     }
 
@@ -445,7 +689,7 @@ impl App {
         self.damage.add(Rect { x: bx, y: by, w: bw + s, h: bh + s });
         let c = &mut self.canvas;
         c.fill_rect(bx + s, by + s, bw, bh, 0x00_00_00);
-        c.fill_rect(bx, by, bw, bh, 0xC0_C0_C0);
+        c.fill_rect(bx, by, bw, bh, GREY);
         c.fill_rect(bx, by, bw, s, 0xFF_FF_FF);
         c.fill_rect(bx, by, s, bh, 0xFF_FF_FF);
         c.fill_rect(bx, by + bh - s, bw, s, 0x80_80_80);
@@ -472,8 +716,8 @@ mod tests {
 
     #[test]
     fn renders_table_drag_and_win() {
-        let mut app = App::new(1000, 760, 1.0);
-        app.game = Game::new(true, &mut Rng::new(5));
+        let mut app = App::new(1000, 760, 1.0, Some(Kind::Klondike));
+        app.game = Game::new(Kind::Klondike, 3, &mut Rng::new(5));
         for _ in 0..2 {
             app.game.draw();
         }
@@ -518,8 +762,8 @@ mod tests {
         save(&sheet, "cards");
 
         // Win and run the cascade for a while.
-        let mut g = Game::new(false, &mut Rng::new(9));
-        g.s = Default::default();
+        let mut g = Game::new(Kind::Klondike, 1, &mut Rng::new(9));
+        g.s = crate::game::State::empty(Kind::Klondike);
         for s in 0..4u8 {
             for r in (1..=13u8).rev() {
                 g.s.tableau[s as usize].push(Card { suit: s, rank: r, up: true });
@@ -545,27 +789,119 @@ mod tests {
         assert!(app.win.is_none() && !app.game.won());
     }
 
+    fn button(app: &App, b: Btn) -> (i32, i32) {
+        let r = app.buttons.iter().find(|(x, _)| *x == b).expect("button drawn").1;
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    fn click(app: &mut App, (x, y): (i32, i32)) {
+        app.mouse_down(x, y, Button::Left);
+        app.mouse_up(x, y, Button::Left);
+    }
+
     #[test]
     fn new_game_button() {
         for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0), (400, 320, 1.0)] {
-            let mut app = App::new(w, h, scale);
+            let mut app = App::new(w, h, scale, Some(Kind::Klondike));
             app.frame();
-            let r = app.new_btn.expect("button drawn");
-            assert!(r.x >= 0 && r.x + r.w <= w, "{w}x{h}: {r:?}");
+            for (_, r) in &app.buttons {
+                assert!(r.x >= 0 && r.x + r.w <= w, "{w}x{h}: {r:?}");
+            }
+            let games = app.buttons[1].1;
+            let new = app.buttons[0].1;
+            assert!(games.x + games.w <= new.x, "buttons overlap at {w}x{h}");
             app.game.draw();
             let before = app.game.s.stock.len();
-            let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+            let (x, y) = button(&app, Btn::New);
             // Pressing only sinks the button; letting go elsewhere does nothing.
             app.mouse_down(x, y, Button::Left);
-            assert!(app.new_btn_down);
+            assert_eq!(app.btn_down, Some(Btn::New));
             save(app.frame().0, "button_down");
             app.mouse_up(x, 10, Button::Left);
             assert_eq!(app.game.s.stock.len(), before);
             // A full click deals again.
-            app.mouse_down(x, y, Button::Left);
-            app.mouse_up(x, y, Button::Left);
+            click(&mut app, (x, y));
             assert!(app.game.s.waste.is_empty() && app.game.s.stock.len() == 24);
             save(app.frame().0, &format!("button_{w}x{h}"));
         }
+    }
+
+    #[test]
+    fn menu_picks_and_resumes_games() {
+        for (w, h, scale) in [(820, 640, 1.0), (1080, 2200, 3.0), (400, 320, 1.0)] {
+            let mut app = App::new(w, h, scale, None);
+            assert_eq!(app.current(), None);
+            save(app.frame().0, &format!("menu_{w}x{h}"));
+            assert_eq!(app.menu_btns.len(), Kind::ALL.len());
+            for (_, r) in &app.menu_btns {
+                assert!(r.x >= 0 && r.x + r.w <= w && r.y >= 0 && r.y + r.h <= h, "{w}x{h}: {r:?}");
+            }
+            // Esc does nothing before a game was picked.
+            app.action(Action::Cancel);
+            assert_eq!(app.current(), None);
+            let r = app.menu_btns[2].1;
+            click(&mut app, (r.x + r.w / 2, r.y + r.h / 2));
+            assert_eq!(app.current(), Some(Kind::Spider));
+            assert_eq!(app.take_nav(), Some(Some(Kind::Spider)));
+            assert_eq!(app.take_nav(), None);
+            app.frame();
+            // Leave for the menu and come back: the same deal carries on.
+            app.game.draw();
+            let stock = app.game.s.stock.len();
+            let games = button(&app, Btn::Games);
+            click(&mut app, games);
+            assert_eq!(app.take_nav(), Some(None));
+            app.frame();
+            app.action(Action::Cancel);
+            assert_eq!(app.current(), Some(Kind::Spider));
+            assert_eq!(app.game.s.stock.len(), stock);
+            // Picking another game deals it.
+            app.action(Action::Cancel);
+            app.action(Action::Pick(1));
+            assert_eq!(app.current(), Some(Kind::FreeCell));
+            assert_eq!(app.title(), "FreeCell Solitaire");
+        }
+    }
+
+    #[test]
+    fn every_game_renders_and_switches_mode() {
+        for kind in Kind::ALL {
+            for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0)] {
+                let mut app = App::new(w, h, scale, Some(kind));
+                app.game = Game::new(kind, app.game.mode, &mut Rng::new(4));
+                app.scene_dirty = true;
+                app.frame();
+                // Every card lands inside the window.
+                app.layout.place(&app.game, &mut app.placed);
+                for p in &app.placed {
+                    assert!(p.x >= 0 && p.x + app.layout.cw <= w, "{kind:?} {w}x{h}");
+                    assert!(p.y >= 0 && p.y + app.layout.ch <= app.layout.table_h, "{kind:?} {w}x{h}");
+                }
+                save(app.frame().0, &format!("{}_{w}x{h}", kind.slug()));
+            }
+            let mut app = App::new(1000, 760, 1.0, Some(kind));
+            let first = app.game.mode;
+            app.action(Action::NextMode);
+            assert_eq!(app.game.mode != first, kind.modes().len() > 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn spider_double_click_and_blocked_deal() {
+        let mut app = App::new(1000, 760, 1.0, Some(Kind::Spider));
+        app.game.s.tableau[3].clear();
+        app.scene_dirty = true;
+        app.frame();
+        let (sx, sy) = app.layout.slot(Pile::Stock);
+        click(&mut app, (sx + 5, sy + 5));
+        assert!(app.notice.is_some());
+        assert_eq!(app.game.s.stock.len(), 50);
+        save(app.frame().0, "spider_notice");
+        // Double-clicking a card moves it into the empty column at worst.
+        app.layout.place(&app.game, &mut app.placed);
+        let p = *app.placed.iter().rev().find(|p| p.pile == Pile::Tableau(0)).unwrap();
+        click(&mut app, (p.x + 5, p.y + 5));
+        click(&mut app, (p.x + 5, p.y + 5));
+        assert_eq!(app.game.s.moves, 1);
     }
 }

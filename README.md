@@ -1,7 +1,25 @@
 # Good Old Cards
 
-Classic Klondike solitaire as a small native Rust app for Windows, macOS and Linux, plus a browser version for GitHub Pages:
+Classic solitaire as a small native Rust app for Windows, macOS and Linux, plus a browser version for GitHub Pages:
 green felt, a blue card back, a grey status bar, and the bouncing-cards cascade when you win.
+
+Four games are included:
+
+| Game | In short |
+| --- | --- |
+| **Klondike** | The classic. Build down in alternating colours, deal one or three cards from the stock. |
+| **FreeCell** | Every card is dealt face up; four free cells hold one card each. Nearly every deal can be won. |
+| **Spider** | Two decks, ten columns. Build King-to-Ace runs of one suit to clear them. Played with 1, 2 or 4 suits. |
+| **Yukon** | Like Klondike without a stock: any face-up card can move, together with everything on top of it. |
+
+On the first start a menu asks which game to play. The **Games** button in the status bar (or `Esc`) brings it back;
+picking the game you came from carries on with the same deal.
+
+![The game menu](screenshots/menu.png)
+
+| FreeCell | Spider |
+| --- | --- |
+| ![FreeCell](screenshots/freecell.png) | ![Spider](screenshots/spider.png) |
 
 ## Why it's light
 
@@ -25,9 +43,13 @@ cargo run --release
 The binary is written to `target/release/`. On Linux you need an X11 or Wayland desktop. The usual libraries
 (`libxkbcommon`, `libX11`/`libwayland`) are loaded at runtime and come with any desktop install.
 
+The desktop app remembers the last game you played (in `last-game` under the usual settings folder) and starts
+straight into it, so the menu only shows on the first start. To pick a game from the command line, pass its name,
+as in `good-old-cards spider`; `good-old-cards menu` opens the menu.
+
 ## Web version
 
-The same code compiles to WebAssembly. The browser build is a static site of about 0.5 MB: `index.html`, a small JS loader and the `.wasm` file. It works with a mouse or a touch screen.
+The same code compiles to WebAssembly. The browser build is a static site of about 0.6 MB: `index.html` pages, a small JS loader and the `.wasm` file. It works with a mouse or a touch screen.
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -36,25 +58,54 @@ cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock
 python3 -m http.server -d dist
 ```
 
+Each game has its own address, so it can be bookmarked or linked to:
+
+| Address | Shows |
+| --- | --- |
+| `/` | The game menu |
+| `/klondike/` | Klondike |
+| `/freecell/` | FreeCell |
+| `/spider/` | Spider |
+| `/yukon/` | Yukon |
+
+`build.sh` writes a small `index.html` into each of those folders; all of them load the same JS and `.wasm`, and
+the game reads the address to decide what to show. Switching games from the menu updates the address, and the
+browser's back and forward buttons move between the menu and the games.
+
 ### Deploying to GitHub Pages
 
-`.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The game will then be at `https://<user>.github.io/good-old-cards/`.
+`.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The menu will then be at `https://<user>.github.io/good-old-cards/`, and Spider, for example, at
+`https://<user>.github.io/good-old-cards/spider/`.
 
-On touch screens, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again.
+On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again or **Games** to switch games.
 
 ## How to play
 
 | Action | Input |
 | --- | --- |
+| Pick a game on the menu | Click it, or press `1`–`4` |
+| Back to the menu | The **Games** button in the status bar, or `Esc` |
 | Move cards | Drag and drop |
 | Deal from the stock / recycle the waste | Click the stock |
 | Send a card to the foundation | Double-click it |
 | Move everything possible to the foundations | Right-click, or `A` |
 | Undo | `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
 | New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
-| Switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
+| Klondike: switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
+| Spider: switch between 1 suit (the default), 2 and 4 suits (starts a new game) | `F3` |
 
-Scoring uses the standard rules:
+Some moves depend on the game:
+
+- **FreeCell**: double-clicking a card that can't go to a foundation puts it in a free cell. Several cards can be
+  moved at once if there are enough free cells and empty columns to move them one by one. Cards that no other card
+  could still need go to the foundations by themselves.
+- **Spider**: a run of one suit moves together, and any card can go on a card one higher. A finished King-to-Ace run
+  leaves the table. Clicking the stock deals a card onto every column, which is only allowed when no column is
+  empty. Double-clicking a card moves its run to the best column.
+- **Yukon**: any face-up card can be dragged, with the cards on top of it, onto a card of the other colour one
+  higher. Empty columns take kings.
+
+Klondike and Yukon scoring uses the standard rules:
 
 | Move | Points |
 | --- | --- |
@@ -66,12 +117,16 @@ Scoring uses the standard rules:
 | Time | −2 every 10 seconds |
 | Winning in 30 seconds or more | Bonus of 700000 / seconds |
 
+Spider starts at 500 points, loses one per move or deal, and gains 100 for each finished run. FreeCell counts moves
+instead of points.
+
 ## Code layout
 
 | File | Contents |
 | --- | --- |
-| `src/game.rs` | Rules, scoring and undo. No rendering. |
-| `src/app.rs` | Input handling, scene drawing and timers. Doesn't depend on the window system. |
+| `src/game.rs` | Rules, scoring and undo for every game. No rendering. |
+| `src/app.rs` | The menu, input handling, scene drawing and timers. Doesn't depend on the window system. |
+| `src/platform.rs` | Which game to start: the page address on the web, the settings file or command line on the desktop |
 | `src/art.rs` | Card faces, back and slots, drawn with anti-aliasing |
 | `src/winanim.rs` | The win cascade |
 | `src/layout.rs` | Positions that scale with the window size |
@@ -79,4 +134,4 @@ Scoring uses the standard rules:
 | `src/main.rs` | Glue code for winit and softbuffer |
 
 Run `cargo test` for the rule tests. With `SNAPSHOT_DIR=/some/dir cargo test`, the tests also save PPM
-screenshots of the table, a drag in progress, the card sheet and the win animation.
+screenshots of the menu, each game's table, a drag in progress, the card sheet and the win animation.

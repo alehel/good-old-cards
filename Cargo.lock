@@ -400,6 +400,8 @@ name = "good-old-cards"
 version = "0.1.0"
 dependencies = [
  "softbuffer",
+ "wasm-bindgen",
+ "web-sys",
  "web-time",
  "winit",
 ]

@@ -8,6 +8,11 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "
 web-time = "1.1.0"
 winit = "0.30.13"
 
+# Reading and setting the page address in the browser (already pulled in by winit).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.100"
+web-sys = { version = "0.3.77", features = ["Document", "EventTarget", "History", "Location", "Window"] }
+
 [profile.release]
 opt-level = 3
 lto = true
