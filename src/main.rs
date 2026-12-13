@@ -23,7 +23,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, StartCause, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -193,6 +193,18 @@ impl ApplicationHandler for Shell {
                 self.redraw();
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let redraw = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => {
+                        app.action(Action::ScrollLines((-lines * 3.0).round() as i32));
+                        true
+                    }
+                    MouseScrollDelta::PixelDelta(p) => app.scroll_by(-p.y.round() as i32),
+                };
+                if redraw {
+                    self.redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as i32, position.y as i32);
                 if app.mouse_move(self.cursor.0, self.cursor.1) {
@@ -238,6 +250,13 @@ impl ApplicationHandler for Shell {
                 let cmd = self.mods.control_key() || self.mods.super_key();
                 let action = match event.logical_key.as_ref() {
                     Key::Named(NamedKey::F1) => Action::Help,
+                    // These only scroll the rules, when they are showing.
+                    Key::Named(NamedKey::ArrowUp) => Action::ScrollLines(-1),
+                    Key::Named(NamedKey::ArrowDown) => Action::ScrollLines(1),
+                    Key::Named(NamedKey::PageUp) => Action::ScrollPages(-1),
+                    Key::Named(NamedKey::PageDown | NamedKey::Space) => Action::ScrollPages(1),
+                    Key::Named(NamedKey::Home) => Action::ScrollPages(-1000),
+                    Key::Named(NamedKey::End) => Action::ScrollPages(1000),
                     Key::Named(NamedKey::F2) => Action::NewGame,
                     Key::Named(NamedKey::F3) => Action::NextMode,
                     Key::Named(NamedKey::Escape) => Action::Cancel,

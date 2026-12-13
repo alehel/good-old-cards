@@ -134,6 +134,28 @@ impl Img {
             }
         }
     }
+
+    /// Like `text`, but only draws the rows from `y0` up to (not including) `y1`.
+    pub fn text_clip(&mut self, x: i32, y: i32, s: i32, color: u32, txt: &str, (y0, y1): (i32, i32)) {
+        if y + 7 * s <= y0 || y >= y1 {
+            return;
+        }
+        for (i, ch) in txt.chars().enumerate() {
+            let g = font::glyph(ch);
+            let ox = x + i as i32 * 6 * s;
+            for gy in 0..7 {
+                let (top, bottom) = ((y + gy as i32 * s).max(y0), (y + (gy as i32 + 1) * s).min(y1));
+                if top >= bottom {
+                    continue;
+                }
+                for gx in 0..5 {
+                    if font::on(&g, gx, gy) {
+                        self.fill_rect(ox + gx as i32 * s, top, s, bottom - top, color);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn text_width(txt: &str, s: i32) -> i32 {

@@ -23,6 +23,9 @@ pub enum Action {
     Pick(usize),
     /// Show or hide how the game is played.
     Help,
+    /// Scroll the rules by this many lines, or pages.
+    ScrollLines(i32),
+    ScrollPages(i32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,6 +40,25 @@ enum Btn {
     New,
     Games,
     Help,
+}
+
+/// Where the rules panel was last drawn, for scrolling it.
+struct HelpView {
+    panel: Rect,
+    /// The scrolling text area and the scrollbar beside it.
+    body: Rect,
+    track: Rect,
+    thumb_h: i32,
+    max_scroll: i32,
+    line_h: i32,
+}
+
+/// A finger or mouse dragging the rules (or their scrollbar thumb).
+struct HelpDrag {
+    y0: i32,
+    scroll0: i32,
+    thumb: bool,
+    moved: bool,
 }
 
 struct Drag {
@@ -96,6 +118,12 @@ pub struct App {
     notice: Option<&'static str>,
     /// The rules of the game are showing over the table.
     help: bool,
+    /// How far down the rules are scrolled, in pixels, when they don't fit.
+    help_scroll: i32,
+    help_view: Option<HelpView>,
+    help_drag: Option<HelpDrag>,
+    /// Only the rules panel needs redrawing (it was scrolled).
+    help_dirty: bool,
 }
 
 impl App {
@@ -133,6 +161,10 @@ impl App {
             btn_down: None,
             notice: None,
             help: false,
+            help_scroll: 0,
+            help_view: None,
+            help_drag: None,
+            help_dirty: false,
         }
     }
 
@@ -186,7 +218,7 @@ impl App {
         self.menu_down = None;
         self.btn_down = None;
         self.notice = None;
-        self.help = false;
+        self.close_help();
         match kind {
             None => self.menu = true,
             Some(k) => {
@@ -222,10 +254,20 @@ impl App {
             return;
         }
         if self.help {
-            // Any key that does something closes the rules first.
-            if !matches!(a, Action::Pick(_)) {
-                self.help = false;
-                self.scene_dirty = true;
+            match a {
+                Action::ScrollLines(n) => {
+                    let line = self.help_view.as_ref().map_or(0, |v| v.line_h);
+                    self.scroll_by(n * line);
+                    return;
+                }
+                Action::ScrollPages(n) => {
+                    let page = self.help_view.as_ref().map_or(0, |v| v.body.h - v.line_h);
+                    self.scroll_by(n.saturating_mul(page));
+                    return;
+                }
+                Action::Pick(_) => {}
+                // Any other key that does something closes the rules first.
+                _ => self.close_help(),
             }
             if matches!(a, Action::Help | Action::Cancel) {
                 return;
@@ -235,9 +277,11 @@ impl App {
             Action::Help => {
                 if self.drag.is_none() && self.win.is_none() {
                     self.help = true;
+                    self.help_scroll = 0;
                     self.scene_dirty = true;
                 }
             }
+            Action::ScrollLines(_) | Action::ScrollPages(_) => {}
             Action::NewGame => self.new_game(),
             Action::NextMode => {
                 let k = self.game.kind;
@@ -263,6 +307,26 @@ impl App {
         }
     }
 
+    fn close_help(&mut self) {
+        self.help = false;
+        self.help_drag = None;
+        self.help_view = None;
+        self.scene_dirty = true;
+    }
+
+    /// Scroll the rules, if they are showing and don't fit. Returns true if
+    /// a redraw is needed.
+    pub fn scroll_by(&mut self, dy: i32) -> bool {
+        let Some(v) = self.help_view.as_ref().filter(|v| self.help && v.max_scroll > 0) else { return false };
+        let to = self.help_scroll.saturating_add(dy).clamp(0, v.max_scroll);
+        if to == self.help_scroll {
+            return false;
+        }
+        self.help_scroll = to;
+        self.help_dirty = true;
+        true
+    }
+
     fn new_game(&mut self) {
         let k = self.game.kind;
         self.game = Game::new(k, self.mode_of(k), &mut self.rng);
@@ -271,7 +335,7 @@ impl App {
         self.last_click = None;
         self.btn_down = None;
         self.notice = None;
-        self.help = false;
+        self.close_help();
         self.scene_dirty = true;
     }
 
@@ -311,10 +375,26 @@ impl App {
         if self.notice.take().is_some() {
             self.status_dirty = true;
         }
-        // A click anywhere, the Help button included, closes the rules.
+        // A click anywhere, the Help button included, closes the rules. When
+        // they scroll, the panel can be dragged instead, and a click on it
+        // closes it when the button comes up without having moved.
         if self.help {
-            self.help = false;
-            self.scene_dirty = true;
+            let inside = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            if let Some(v) = self.help_view.as_ref().filter(|v| v.max_scroll > 0 && inside(v.panel)) {
+                // The scrollbar's hit area is wider than it looks, for fingers.
+                let grab = Rect { x: v.track.x - 2 * v.track.w, w: 4 * v.track.w, ..v.track };
+                let thumb = inside(grab);
+                if thumb {
+                    // Jump so the thumb is centred under the pointer.
+                    let room = (v.track.h - v.thumb_h).max(1);
+                    let at = y - v.track.y - v.thumb_h / 2;
+                    let to = (at as i64 * v.max_scroll as i64 / room as i64) as i32;
+                    self.scroll_by(to - self.help_scroll);
+                }
+                self.help_drag = Some(HelpDrag { y0: y, scroll0: self.help_scroll, thumb, moved: thumb });
+                return;
+            }
+            self.close_help();
             return;
         }
         if self.win.is_some() {
@@ -376,6 +456,23 @@ impl App {
 
     /// Returns true if a redraw is needed.
     pub fn mouse_move(&mut self, x: i32, y: i32) -> bool {
+        if let Some(d) = self.help_drag.as_mut() {
+            let dy = y - d.y0;
+            d.moved |= dy.abs() > 3;
+            let Some(v) = &self.help_view else { return false };
+            let to = if d.thumb {
+                // The thumb follows the pointer along the track.
+                let room = (v.track.h - v.thumb_h).max(1);
+                d.scroll0 + (dy as i64 * v.max_scroll as i64 / room as i64) as i32
+            } else if d.moved {
+                // The text follows the finger.
+                d.scroll0 - dy
+            } else {
+                return false;
+            };
+            let by = to - self.help_scroll;
+            return self.scroll_by(by);
+        }
         let Some(d) = self.drag.as_mut() else { return false };
         d.x = x;
         d.y = y;
@@ -397,6 +494,12 @@ impl App {
                     let k = self.menu_btns[i].0;
                     self.navigate(Some(k));
                 }
+            }
+            return;
+        }
+        if let Some(d) = self.help_drag.take() {
+            if !d.moved {
+                self.close_help();
             }
             return;
         }
@@ -521,6 +624,12 @@ impl App {
             self.canvas.copy_rect(&self.scene, r);
             self.damage.add(r);
         }
+        // Scrolling the rules repaints just their panel, which covers
+        // exactly the same area as before.
+        if std::mem::take(&mut self.help_dirty) && self.help && !self.menu {
+            self.render_help();
+            self.canvas_dirty = true;
+        }
         if self.canvas_dirty {
             // Only send what actually changed: a move touches a column or
             // two, not the whole table.
@@ -587,53 +696,95 @@ impl App {
         self.render_status();
     }
 
-    /// The rules of the current game, in a panel over the table.
+    /// The rules of the current game, in a panel over the table. When they
+    /// don't fit even at the smallest text size, the middle of the panel
+    /// scrolls and gets a scrollbar.
     fn render_help(&mut self) {
         let l = &self.layout;
         let (w, h) = (l.w, l.table_h);
         let rules = help::rules(self.game.kind);
         let title = format!("How to play {}", self.game.kind.name());
-        let footer = "Click anywhere or press F1 to close";
-        // Lines of body text at text scale `s`, wrapped to the panel.
-        let layout = |s: i32| {
+        // Title and footer, around the text.
+        let chrome = |s: i32| 8 * s + 14 * s + 6 * s + 4 * s + 7 * s + 8 * s;
+        // Lines of text at scale `s`, wrapped to the panel, and their height.
+        let wrap = |s: i32, narrower: usize| {
             // A margin of a few text units on each side, and at most 70
             // characters a line so wide windows stay readable.
-            let chars = ((w - 24 * s) / (6 * s)).clamp(10, 70) as usize;
+            let chars = (((w - 24 * s) / (6 * s)).clamp(10, 70) as usize).saturating_sub(narrower).max(10);
             let mut lines: Vec<(bool, String)> = Vec::new();
             for (head, body) in rules {
                 lines.push((true, head.to_string()));
                 lines.extend(help::wrap(body, chars).into_iter().map(|t| (false, t)));
             }
-            let height = 8 * s + 14 * s + 6 * s + lines.len() as i32 * 9 * s + rules.len() as i32 * 4 * s + 4 * s + 7 * s + 8 * s;
+            let height = lines.len() as i32 * 9 * s + rules.len() as i32 * 4 * s;
             (chars, lines, height)
         };
+        let avail = h - 2 * l.gap;
         let mut s = l.fs.max(1);
-        while s > 1 && layout(s).2 > h - 2 * l.gap {
+        while s > 1 && chrome(s) + wrap(s, 0).2 > avail {
             s -= 1;
         }
-        let (chars, lines, ph) = layout(s);
-        let pw = (chars as i32 * 6 * s + 16 * s).min(w - 2 * s);
+        let scrolls = chrome(s) + wrap(s, 0).2 > avail;
+        // Leave room for the scrollbar when there is one.
+        let (chars, lines, content_h) = wrap(s, if scrolls { 2 } else { 0 });
+        let view_h = if scrolls { (avail - chrome(s)).max(9 * s) } else { content_h };
+        let ph = chrome(s) + view_h;
+        // The scrollbar stays wide enough to see and grab at small sizes.
+        let bar_w = (6 * s).max(10);
+        let pw = (chars as i32 * 6 * s + 16 * s + if scrolls { bar_w + 4 * s } else { 0 }).min(w - 2 * s);
+        let max_scroll = (content_h - view_h).max(0);
+        self.help_scroll = self.help_scroll.clamp(0, max_scroll);
+        let scroll = self.help_scroll;
+
         // The title is twice the size of the text, if that fits.
         let ts = if text_width(&title, 2 * s) + 16 * s <= pw { 2 * s } else { s };
         let (px, py) = ((w - pw) / 2, ((h - ph) / 2).max(s));
         self.scene.fill_rect(px + s, py + s, pw, ph, 0x00_00_00);
         Self::bevel(&mut self.scene, Rect { x: px, y: py, w: pw, h: ph }, s, false);
-        let mut y = py + 8 * s;
-        self.scene.text(px + 8 * s, y + 7 * (2 * s - ts) / 2, ts, 0, &title);
-        y += 14 * s + 6 * s;
+        self.scene.text(px + 8 * s, py + 8 * s + 7 * (2 * s - ts) / 2, ts, 0, &title);
+
+        let body = Rect { x: px + 8 * s, y: py + 28 * s, w: pw - 16 * s, h: view_h };
+        let clip = (body.y, body.y + body.h);
+        let mut y = body.y - scroll;
         for (head, t) in &lines {
             if *head {
                 y += 4 * s;
-                self.scene.text(px + 8 * s, y, s, 0x00_00_80, t);
-            } else {
-                self.scene.text(px + 8 * s, y, s, 0, t);
             }
+            let color = if *head { 0x00_00_80 } else { 0 };
+            self.scene.text_clip(body.x, y, s, color, t, clip);
             y += 9 * s;
         }
-        y += 4 * s;
+
+        // A sunken track with a raised thumb, sized to how much shows.
+        let track = Rect { x: px + pw - 4 * s - bar_w, y: body.y, w: bar_w, h: view_h };
+        let thumb_h = if content_h > 0 { (view_h as i64 * view_h as i64 / content_h as i64) as i32 } else { view_h };
+        let thumb_h = thumb_h.clamp(8 * s, view_h);
+        if scrolls {
+            let t = track;
+            // A dithered track, like the classic scrollbars.
+            for yy in t.y..t.y + t.h {
+                for xx in t.x..t.x + t.w {
+                    let c = if (xx + yy) % 2 == 0 { 0xFF_FF_FF } else { GREY };
+                    self.scene.fill_rect(xx, yy, 1, 1, c);
+                }
+            }
+            let ty = t.y + ((t.h - thumb_h) as i64 * scroll as i64 / max_scroll.max(1) as i64) as i32;
+            let r = Rect { x: t.x + s, y: ty + s, w: t.w - 2 * s, h: thumb_h - 2 * s };
+            Self::bevel(&mut self.scene, r, s, false);
+        }
+
+        let footer = if scrolls { "Drag or scroll to read, click to close" } else { "Click anywhere or press F1 to close" };
         let footer = if text_width(footer, s) + 16 * s <= pw { footer } else { "Tap anywhere to close" };
         let fw = text_width(footer, s);
-        self.scene.text(px + (pw - fw) / 2, y, s, 0x40_40_40, footer);
+        self.scene.text(px + (pw - fw) / 2, body.y + view_h + 4 * s, s, 0x40_40_40, footer);
+        self.help_view = Some(HelpView {
+            panel: Rect { x: px, y: py, w: pw, h: ph },
+            body,
+            track,
+            thumb_h,
+            max_scroll,
+            line_h: 9 * s,
+        });
     }
 
     /// A bevelled grey button, pressed in when `down`.
@@ -1017,6 +1168,82 @@ mod tests {
                 assert!(!app.help);
             }
         }
+    }
+
+    #[test]
+    fn help_scrolls_when_it_does_not_fit() {
+        // Roomy windows never scroll.
+        for (w, h, scale) in [(400, 320, 1.0), (1000, 760, 1.0), (1080, 2200, 3.0)] {
+            for kind in Kind::ALL {
+                let mut app = App::new(w, h, scale, Some(kind));
+                app.action(Action::Help);
+                app.frame();
+                assert_eq!(app.help_view.as_ref().unwrap().max_scroll, 0, "{kind:?} {w}x{h}");
+            }
+        }
+        // A short browser window does.
+        let (w, h) = (520, 230);
+        let mut app = App::new(w, h, 1.0, Some(Kind::Klondike));
+        app.action(Action::Help);
+        app.frame();
+        let v = app.help_view.as_ref().unwrap();
+        let (max, panel, track, body) = (v.max_scroll, v.panel, v.track, v.body);
+        assert!(max > 0);
+        assert!(panel.y >= 0 && panel.y + panel.h <= app.layout.table_h, "{panel:?}");
+        app.scene_dirty = true;
+        let (img, _) = app.frame();
+        // Nothing of the text spills out of its window.
+        let heading = 0x00_00_80;
+        let rows = |img: &Img, y0: i32, y1: i32| (y0..y1).any(|y| img.px[(y * w) as usize..((y + 1) * w) as usize].contains(&heading));
+        assert!(!rows(img, panel.y, body.y));
+        save(app.frame().0, "help_scroll_top");
+
+        // Wheel and keys.
+        assert!(!app.scroll_by(-10), "already at the top");
+        assert!(app.scroll_by(15));
+        assert_eq!(app.help_scroll, 15);
+        let line_h = app.help_view.as_ref().unwrap().line_h;
+        app.action(Action::ScrollLines(1));
+        assert_eq!(app.help_scroll, 15 + line_h);
+        app.action(Action::ScrollPages(1000));
+        assert_eq!(app.help_scroll, max);
+        assert!(app.help, "scrolling keeps the rules open");
+        // Only the panel is repainted.
+        let (img, dmg) = app.frame();
+        let Damage::Rects(r) = dmg else { panic!("{dmg:?}") };
+        assert!(r.iter().all(|r| r.y >= panel.y && r.y + r.h <= panel.y + panel.h + 1), "{r:?}");
+        assert!(!rows(img, body.y + body.h, panel.y + panel.h));
+        save(app.frame().0, "help_scroll_end");
+        app.action(Action::ScrollPages(-1000));
+        assert_eq!(app.help_scroll, 0);
+
+        // Dragging the thumb to the bottom scrolls to the end.
+        let tx = track.x + track.w / 2;
+        app.mouse_down(tx, track.y + 2, Button::Left);
+        app.mouse_move(tx, track.y + track.h + 50);
+        app.mouse_up(tx, track.y + track.h + 50, Button::Left);
+        assert_eq!(app.help_scroll, max);
+        assert!(app.help);
+        // Dragging the text pulls it along with the finger.
+        let (cx, cy) = (panel.x + panel.w / 3, body.y + body.h / 2);
+        app.mouse_down(cx, cy, Button::Left);
+        app.mouse_move(cx, cy + 20);
+        app.mouse_up(cx, cy + 20, Button::Left);
+        assert_eq!(app.help_scroll, max - 20);
+        assert!(app.help);
+        // A plain click still closes it, inside the panel or out.
+        click(&mut app, (cx, cy));
+        assert!(!app.help);
+        app.action(Action::Help);
+        app.frame();
+        assert_eq!(app.help_scroll, 0, "opens at the top again");
+        click(&mut app, (2, 2));
+        assert!(!app.help);
+        // Scroll keys do nothing to a game without the rules up.
+        let before = app.game.s.stock.len();
+        app.action(Action::ScrollPages(1));
+        assert_eq!(app.game.s.stock.len(), before);
+        assert!(!app.scroll_by(10));
     }
 
     #[test]

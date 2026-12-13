@@ -87,6 +87,7 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | Pick a game on the menu | Click it, or press `1`–`4` |
 | Back to the menu | The **Games** button in the status bar, or `Esc` |
 | How to play the current game | The **Help** button in the status bar, or `F1`. Click anywhere to close it. |
+| Scroll the rules, in a window too small for them | Mouse wheel, drag the text or the scrollbar, arrow keys, `Page Up`/`Page Down`/`Space`, `Home`/`End` |
 | Move cards | Drag and drop |
 | Deal from the stock / recycle the waste | Click the stock |
 | Send a card to the foundation | Double-click it |
