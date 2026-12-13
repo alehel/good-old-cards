@@ -12,8 +12,10 @@ permissions:
   pages: write
   id-token: write
 
+# One run at a time per branch: a newer push replaces an older run of the
+# same branch, but a push to another branch never cancels main's deploy.
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
