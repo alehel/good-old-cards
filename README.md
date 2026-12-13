@@ -12,7 +12,8 @@ Four games are included:
 | **Spider** | Two decks, ten columns. Build King-to-Ace runs of one suit to clear them. Played with 1, 2 or 4 suits. |
 | **Yukon** | Like Klondike without a stock: any face-up card can move, together with everything on top of it. |
 
-On the first start a menu asks which game to play. The **Games** button in the status bar (or `Esc`) brings it back;
+On the first start a menu asks which game to play. Each game has a **Help** button (or `F1`) that explains its
+rules, scoring and shortcuts. The **Games** button in the status bar (or `Esc`) brings it back;
 picking the game you came from carries on with the same deal.
 
 ![The game menu](screenshots/menu.png)
@@ -77,7 +78,7 @@ browser's back and forward buttons move between the menu and the games.
 `.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The menu will then be at `https://<user>.github.io/good-old-cards/`, and Spider, for example, at
 `https://<user>.github.io/good-old-cards/spider/`.
 
-On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again or **Games** to switch games.
+On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again, **Games** to switch games or **Help** (**?** on narrow screens) for the rules.
 
 ## How to play
 
@@ -85,6 +86,7 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | --- | --- |
 | Pick a game on the menu | Click it, or press `1`–`4` |
 | Back to the menu | The **Games** button in the status bar, or `Esc` |
+| How to play the current game | The **Help** button in the status bar, or `F1`. Click anywhere to close it. |
 | Move cards | Drag and drop |
 | Deal from the stock / recycle the waste | Click the stock |
 | Send a card to the foundation | Double-click it |
@@ -126,6 +128,7 @@ instead of points.
 | --- | --- |
 | `src/game.rs` | Rules, scoring and undo for every game. No rendering. |
 | `src/app.rs` | The menu, input handling, scene drawing and timers. Doesn't depend on the window system. |
+| `src/help.rs` | The rules text shown by the Help button |
 | `src/platform.rs` | Which game to start: the page address on the web, the settings file or command line on the desktop |
 | `src/art.rs` | Card faces, back and slots, drawn with anti-aliasing |
 | `src/winanim.rs` | The win cascade |

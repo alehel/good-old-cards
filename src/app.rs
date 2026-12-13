@@ -6,6 +6,7 @@ use web_time::Instant;
 
 use crate::art::{CardArt, FELT};
 use crate::game::{Card, Game, Kind, Pile, Rng};
+use crate::help;
 use crate::layout::{Layout, Placed};
 use crate::render::{diff_bbox, text_width, Damage, Img, Rect};
 use crate::winanim::WinAnim;
@@ -20,6 +21,8 @@ pub enum Action {
     Cancel,
     /// Pick the n-th game on the menu.
     Pick(usize),
+    /// Show or hide how the game is played.
+    Help,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +36,7 @@ pub enum Button {
 enum Btn {
     New,
     Games,
+    Help,
 }
 
 struct Drag {
@@ -90,6 +94,8 @@ pub struct App {
     btn_down: Option<Btn>,
     /// A message shown in the status bar until the next click.
     notice: Option<&'static str>,
+    /// The rules of the game are showing over the table.
+    help: bool,
 }
 
 impl App {
@@ -126,6 +132,7 @@ impl App {
             buttons: Vec::new(),
             btn_down: None,
             notice: None,
+            help: false,
         }
     }
 
@@ -179,6 +186,7 @@ impl App {
         self.menu_down = None;
         self.btn_down = None;
         self.notice = None;
+        self.help = false;
         match kind {
             None => self.menu = true,
             Some(k) => {
@@ -213,7 +221,23 @@ impl App {
             }
             return;
         }
+        if self.help {
+            // Any key that does something closes the rules first.
+            if !matches!(a, Action::Pick(_)) {
+                self.help = false;
+                self.scene_dirty = true;
+            }
+            if matches!(a, Action::Help | Action::Cancel) {
+                return;
+            }
+        }
         match a {
+            Action::Help => {
+                if self.drag.is_none() && self.win.is_none() {
+                    self.help = true;
+                    self.scene_dirty = true;
+                }
+            }
             Action::NewGame => self.new_game(),
             Action::NextMode => {
                 let k = self.game.kind;
@@ -247,6 +271,7 @@ impl App {
         self.last_click = None;
         self.btn_down = None;
         self.notice = None;
+        self.help = false;
         self.scene_dirty = true;
     }
 
@@ -285,6 +310,12 @@ impl App {
         }
         if self.notice.take().is_some() {
             self.status_dirty = true;
+        }
+        // A click anywhere, the Help button included, closes the rules.
+        if self.help {
+            self.help = false;
+            self.scene_dirty = true;
+            return;
         }
         if self.win.is_some() {
             if self.btn_at(x, y) == Some(Btn::Games) {
@@ -375,6 +406,7 @@ impl App {
                 match btn {
                     Btn::New => self.new_game(),
                     Btn::Games => self.navigate(None),
+                    Btn::Help => self.action(Action::Help),
                 }
             }
             return;
@@ -549,7 +581,59 @@ impl App {
             }
             self.scene.blit(self.art.get(p.card), p.x, p.y, l.table_h);
         }
+        if self.help {
+            self.render_help();
+        }
         self.render_status();
+    }
+
+    /// The rules of the current game, in a panel over the table.
+    fn render_help(&mut self) {
+        let l = &self.layout;
+        let (w, h) = (l.w, l.table_h);
+        let rules = help::rules(self.game.kind);
+        let title = format!("How to play {}", self.game.kind.name());
+        let footer = "Click anywhere or press F1 to close";
+        // Lines of body text at text scale `s`, wrapped to the panel.
+        let layout = |s: i32| {
+            // A margin of a few text units on each side, and at most 70
+            // characters a line so wide windows stay readable.
+            let chars = ((w - 24 * s) / (6 * s)).clamp(10, 70) as usize;
+            let mut lines: Vec<(bool, String)> = Vec::new();
+            for (head, body) in rules {
+                lines.push((true, head.to_string()));
+                lines.extend(help::wrap(body, chars).into_iter().map(|t| (false, t)));
+            }
+            let height = 8 * s + 14 * s + 6 * s + lines.len() as i32 * 9 * s + rules.len() as i32 * 4 * s + 4 * s + 7 * s + 8 * s;
+            (chars, lines, height)
+        };
+        let mut s = l.fs.max(1);
+        while s > 1 && layout(s).2 > h - 2 * l.gap {
+            s -= 1;
+        }
+        let (chars, lines, ph) = layout(s);
+        let pw = (chars as i32 * 6 * s + 16 * s).min(w - 2 * s);
+        // The title is twice the size of the text, if that fits.
+        let ts = if text_width(&title, 2 * s) + 16 * s <= pw { 2 * s } else { s };
+        let (px, py) = ((w - pw) / 2, ((h - ph) / 2).max(s));
+        self.scene.fill_rect(px + s, py + s, pw, ph, 0x00_00_00);
+        Self::bevel(&mut self.scene, Rect { x: px, y: py, w: pw, h: ph }, s, false);
+        let mut y = py + 8 * s;
+        self.scene.text(px + 8 * s, y + 7 * (2 * s - ts) / 2, ts, 0, &title);
+        y += 14 * s + 6 * s;
+        for (head, t) in &lines {
+            if *head {
+                y += 4 * s;
+                self.scene.text(px + 8 * s, y, s, 0x00_00_80, t);
+            } else {
+                self.scene.text(px + 8 * s, y, s, 0, t);
+            }
+            y += 9 * s;
+        }
+        y += 4 * s;
+        let footer = if text_width(footer, s) + 16 * s <= pw { footer } else { "Tap anywhere to close" };
+        let fw = text_width(footer, s);
+        self.scene.text(px + (pw - fw) / 2, y, s, 0x40_40_40, footer);
     }
 
     /// A bevelled grey button, pressed in when `down`.
@@ -582,21 +666,29 @@ impl App {
         let pad = 4 * fs;
         let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
         // The buttons always show; the text shrinks to make room for them.
-        let fits = |left: &str, new: &str| pad + text_width(left, fs) + 4 * fs + btn_w(new) + 3 * fs + btn_w("Games") <= l.w - pad;
-        let (left, label) = [(&full, "New Game"), (&full, "New"), (&short, "New"), (&tiny, "New")]
-            .into_iter()
-            .find(|(t, b)| fits(t, b))
-            .unwrap_or((&tiny, "New"));
+        let fits = |left: &str, new: &str, help: &str| {
+            pad + text_width(left, fs) + 4 * fs + btn_w(new) + btn_w("Games") + btn_w(help) + 6 * fs <= l.w - pad
+        };
+        let (left, label, help) = [
+            (&full, "New Game", "Help"),
+            (&full, "New", "Help"),
+            (&short, "New", "Help"),
+            (&short, "New", "?"),
+            (&tiny, "New", "?"),
+        ]
+        .into_iter()
+        .find(|(t, b, h)| fits(t, b, h))
+        .unwrap_or((&tiny, "New", "?"));
         self.scene.text(pad, ty, fs, 0, left);
 
         // Bevelled buttons at the right end of the bar.
         let (by, bh) = (y0 + 2 * fs, l.status_h - 3 * fs);
         let mut right_x = l.w - pad;
         self.buttons.clear();
-        for (btn, text) in [(Btn::New, label), (Btn::Games, "Games")] {
+        for (btn, text) in [(Btn::New, label), (Btn::Games, "Games"), (Btn::Help, help)] {
             let bw = btn_w(text);
             let bx = right_x - bw;
-            let down = self.btn_down == Some(btn);
+            let down = self.btn_down == Some(btn) || (btn == Btn::Help && self.help);
             let r = Rect { x: bx, y: by, w: bw, h: bh };
             Self::bevel(&mut self.scene, r, fs, down);
             let shift = if down { fs } else { 0 };
@@ -607,9 +699,9 @@ impl App {
 
         let k = g.kind;
         let hint = match k {
-            Kind::Klondike => "  |  F2 New  F3 Draw 1/3  Ctrl+Z Undo",
-            Kind::Spider => "  |  F2 New  F3 Suits  Ctrl+Z Undo",
-            _ => "F2 New  Ctrl+Z Undo  Esc Games",
+            Kind::Klondike => "  |  F1 Help  F2 New  F3 Draw 1/3",
+            Kind::Spider => "  |  F1 Help  F2 New  F3 Suits",
+            _ => "F1 Help  F2 New  Ctrl+Z Undo",
         };
         let right = format!("{}{hint}", k.mode_label(g.mode));
         let rw = text_width(&right, fs);
@@ -807,9 +899,11 @@ mod tests {
             for (_, r) in &app.buttons {
                 assert!(r.x >= 0 && r.x + r.w <= w, "{w}x{h}: {r:?}");
             }
-            let games = app.buttons[1].1;
-            let new = app.buttons[0].1;
-            assert!(games.x + games.w <= new.x, "buttons overlap at {w}x{h}");
+            // Right to left: New Game, Games, Help.
+            for pair in app.buttons.windows(2) {
+                assert!(pair[1].1.x + pair[1].1.w <= pair[0].1.x, "buttons overlap at {w}x{h}");
+            }
+            assert_eq!(app.buttons.len(), 3);
             app.game.draw();
             let before = app.game.s.stock.len();
             let (x, y) = button(&app, Btn::New);
@@ -883,6 +977,45 @@ mod tests {
             let first = app.game.mode;
             app.action(Action::NextMode);
             assert_eq!(app.game.mode != first, kind.modes().len() > 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn help_opens_and_closes() {
+        for kind in Kind::ALL {
+            for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0), (400, 320, 1.0)] {
+                let mut app = App::new(w, h, scale, Some(kind));
+                app.frame();
+                let before: Vec<usize> = app.game.s.tableau.iter().map(|t| t.len()).collect();
+                // The Help button opens the rules...
+                let help = button(&app, Btn::Help);
+                click(&mut app, help);
+                assert!(app.help, "{kind:?}");
+                let (table_h, tab_y) = (app.layout.table_h, app.layout.tab_y);
+                let (img, _) = app.frame();
+                // ...drawn over the table only, never the status bar.
+                let bar = (table_h * w) as usize;
+                assert!(img.px[bar..].iter().all(|&p| p != 0x00_00_80), "{kind:?} {w}x{h}");
+                save(app.frame().0, &format!("help_{}_{w}x{h}", kind.slug()));
+                // A click on the table closes them without touching the cards.
+                click(&mut app, (w / 2, tab_y + 5));
+                assert!(!app.help);
+                let after: Vec<usize> = app.game.s.tableau.iter().map(|t| t.len()).collect();
+                assert_eq!(before, after);
+                // F1 toggles, and Esc closes without leaving the game.
+                app.action(Action::Help);
+                assert!(app.help);
+                app.action(Action::Help);
+                assert!(!app.help);
+                app.action(Action::Help);
+                app.action(Action::Cancel);
+                assert!(!app.help && app.current() == Some(kind));
+                // Clicking Help again while open just closes the panel.
+                click(&mut app, help);
+                assert!(app.help);
+                click(&mut app, help);
+                assert!(!app.help);
+            }
         }
     }
 

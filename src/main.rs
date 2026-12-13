@@ -12,6 +12,7 @@ mod app;
 mod art;
 mod font;
 mod game;
+mod help;
 mod layout;
 mod platform;
 mod render;
@@ -236,6 +237,7 @@ impl ApplicationHandler for Shell {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !event.repeat => {
                 let cmd = self.mods.control_key() || self.mods.super_key();
                 let action = match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::F1) => Action::Help,
                     Key::Named(NamedKey::F2) => Action::NewGame,
                     Key::Named(NamedKey::F3) => Action::NextMode,
                     Key::Named(NamedKey::Escape) => Action::Cancel,
