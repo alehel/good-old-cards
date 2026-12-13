@@ -7,7 +7,9 @@ use web_time::Instant;
 use crate::art::{CardArt, FELT};
 use crate::game::{Card, Game, Kind, Pile, Rng};
 use crate::layout::{Layout, Placed};
+use crate::platform;
 use crate::render::{diff_bbox, text_width, Damage, Img, Rect};
+use crate::scores::{self, Board, Entry, Table};
 use crate::winanim::WinAnim;
 
 pub enum Action {
@@ -20,6 +22,11 @@ pub enum Action {
     Cancel,
     /// Pick the n-th game on the menu.
     Pick(usize),
+    /// Open or close the high-score screen.
+    Scores,
+    /// The high-score screen: the previous or next game's table.
+    Prev,
+    Next,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +40,15 @@ pub enum Button {
 enum Btn {
     New,
     Games,
+}
+
+/// The buttons on the high-score screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ScoreBtn {
+    Prev,
+    Next,
+    Reset,
+    Close,
 }
 
 struct Drag {
@@ -50,6 +66,8 @@ struct Drag {
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const GREY: u32 = 0xC0_C0_C0;
+/// Highlights: a new high score, and its row in the table.
+const NAVY: u32 = 0x00_00_80;
 
 pub struct App {
     pub layout: Layout,
@@ -90,6 +108,23 @@ pub struct App {
     btn_down: Option<Btn>,
     /// A message shown in the status bar until the next click.
     notice: Option<&'static str>,
+    /// Every high-score table, and each one as last read from storage.
+    boards: Vec<Board>,
+    tables: Vec<Table>,
+    /// The high-score screen is showing `boards[i]`.
+    scores_view: Option<usize>,
+    /// Its buttons as last drawn, and the one held down.
+    score_btns: Vec<(ScoreBtn, Rect)>,
+    score_down: Option<ScoreBtn>,
+    /// Reset was pressed once; pressing it again clears the table.
+    reset_armed: bool,
+    /// The menu's and the win banner's High scores buttons, as last drawn.
+    menu_scores: Option<Rect>,
+    banner_btn: Option<Rect>,
+    /// The game on the table has been counted as played.
+    counted: bool,
+    /// The game on the table was won: its table and the place it took there.
+    last_win: Option<(Board, Option<usize>)>,
 }
 
 impl App {
@@ -126,7 +161,106 @@ impl App {
             buttons: Vec::new(),
             btn_down: None,
             notice: None,
+            boards: Board::all(),
+            tables: Board::all().into_iter().map(load_table).collect(),
+            scores_view: None,
+            score_btns: Vec::new(),
+            score_down: None,
+            reset_armed: false,
+            menu_scores: None,
+            banner_btn: None,
+            counted: false,
+            last_win: None,
         }
+    }
+
+    // -------------------------------------------------------- high scores ---
+
+    /// The table the game on the table counts towards.
+    fn board(&self) -> Board {
+        Board { kind: self.game.kind, mode: self.game.mode }
+    }
+
+    fn board_index(&self, b: Board) -> usize {
+        self.boards.iter().position(|&x| x == b).unwrap_or(0)
+    }
+
+    /// Read every table again (another browser tab may have played).
+    fn reload_tables(&mut self) {
+        self.tables = self.boards.iter().map(|&b| load_table(b)).collect();
+    }
+
+    /// Change a table and save it. It is read first, so that wins from
+    /// another tab are kept.
+    fn update_table<R>(&mut self, b: Board, f: impl FnOnce(&mut Table) -> R) -> R {
+        let mut t = load_table(b);
+        let r = f(&mut t);
+        platform::save(&b.key(), &t.to_text());
+        let i = self.board_index(b);
+        self.tables[i] = t;
+        r
+    }
+
+    fn open_scores(&mut self, b: Board) {
+        self.reload_tables();
+        self.scores_view = Some(self.board_index(b));
+        self.score_down = None;
+        self.reset_armed = false;
+        self.drag = None;
+        self.menu_down = None;
+        self.btn_down = None;
+        self.scene_dirty = true;
+        self.damage = Damage::Full;
+    }
+
+    fn close_scores(&mut self) {
+        self.scores_view = None;
+        self.score_down = None;
+        self.scene_dirty = true;
+        self.damage = Damage::Full;
+    }
+
+    fn page_scores(&mut self, step: isize) {
+        if let Some(i) = self.scores_view {
+            let n = self.boards.len() as isize;
+            self.scores_view = Some((i as isize + step).rem_euclid(n) as usize);
+            self.reset_armed = false;
+            self.scene_dirty = true;
+        }
+    }
+
+    fn reset_scores(&mut self) {
+        let Some(i) = self.scores_view else { return };
+        let b = self.boards[i];
+        self.update_table(b, |t| *t = Table::default());
+        if let Some((lb, rank)) = &mut self.last_win
+            && *lb == b
+        {
+            *rank = None;
+        }
+        self.reset_armed = false;
+        self.scene_dirty = true;
+    }
+
+    /// Count the game as played on its first move, and record a win.
+    fn record_progress(&mut self) {
+        let b = self.board();
+        if !self.counted && self.game.started_at().is_some() {
+            self.counted = true;
+            self.update_table(b, Table::record_start);
+        }
+        if self.game.won() && self.last_win.is_none() {
+            let g = &self.game;
+            let value = if b.fewer_is_better() { g.s.moves } else { g.score().max(0) as u32 };
+            let e = Entry { value, secs: g.elapsed(), when: scores::now() };
+            let rank = self.update_table(b, |t| t.record_win(e, b.fewer_is_better()));
+            self.last_win = Some((b, rank));
+        }
+    }
+
+    /// The won game made it to the top of its table.
+    fn new_best(&self) -> bool {
+        self.game.won() && matches!(self.last_win, Some((_, Some(0))))
     }
 
     fn mode_of(&self, k: Kind) -> u8 {
@@ -179,8 +313,12 @@ impl App {
         self.menu_down = None;
         self.btn_down = None;
         self.notice = None;
+        self.scores_view = None;
         match kind {
-            None => self.menu = true,
+            None => {
+                self.menu = true;
+                self.reload_tables();
+            }
             Some(k) => {
                 self.menu = false;
                 self.picked = true;
@@ -188,6 +326,8 @@ impl App {
                 if k != self.game.kind || self.game.won() {
                     self.game = Game::new(k, self.mode_of(k), &mut self.rng);
                     self.last_click = None;
+                    self.counted = false;
+                    self.last_win = None;
                 }
                 let (w, h) = (self.layout.w, self.layout.h);
                 self.set_layout(w, h);
@@ -205,6 +345,23 @@ impl App {
     // ------------------------------------------------------------- input ---
 
     pub fn action(&mut self, a: Action) {
+        if self.scores_view.is_some() {
+            match a {
+                Action::Scores | Action::Cancel => self.close_scores(),
+                Action::Prev => self.page_scores(-1),
+                Action::Next => self.page_scores(1),
+                _ => {}
+            }
+            return;
+        }
+        if let Action::Scores = a {
+            // The table of the game just won, or of the game being played
+            // (with the option picked last, on the menu).
+            let k = self.game.kind;
+            let b = if self.menu { Board { kind: k, mode: self.mode_of(k) } } else { self.board() };
+            self.open_scores(b);
+            return;
+        }
         if self.menu {
             match a {
                 Action::Pick(i) if i < Kind::ALL.len() => self.navigate(Some(Kind::ALL[i])),
@@ -235,7 +392,7 @@ impl App {
                     None => self.navigate(None),
                 }
             }
-            Action::Pick(_) => {}
+            Action::Pick(_) | Action::Scores | Action::Prev | Action::Next => {}
         }
     }
 
@@ -247,6 +404,9 @@ impl App {
         self.last_click = None;
         self.btn_down = None;
         self.notice = None;
+        self.banner_btn = None;
+        self.counted = false;
+        self.last_win = None;
         self.scene_dirty = true;
     }
 
@@ -258,8 +418,16 @@ impl App {
         self.buttons.iter().find(|(_, r)| x >= r.x && x < r.x + r.w).map(|&(b, _)| b)
     }
 
+    /// The menu entry at a point; `Kind::ALL.len()` is the High scores button.
     fn menu_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.menu_btns.iter().position(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        self.menu_btns
+            .iter()
+            .position(|(_, r)| r.contains(x, y))
+            .or_else(|| self.menu_scores.filter(|r| r.contains(x, y)).map(|_| Kind::ALL.len()))
+    }
+
+    fn score_btn_at(&self, x: i32, y: i32) -> Option<ScoreBtn> {
+        self.score_btns.iter().find(|(_, r)| r.contains(x, y)).map(|&(b, _)| b)
     }
 
     fn auto_play(&mut self) {
@@ -270,12 +438,20 @@ impl App {
 
     fn after_move(&mut self) {
         self.scene_dirty = true;
+        self.record_progress();
         if self.game.won() && self.win.is_none() {
             self.win = Some(WinAnim::new(Instant::now(), self.game.s.foundations.len()));
         }
     }
 
     pub fn mouse_down(&mut self, x: i32, y: i32, b: Button) {
+        if self.scores_view.is_some() {
+            if b == Button::Left {
+                self.score_down = self.score_btn_at(x, y);
+                self.scene_dirty |= self.score_down.is_some();
+            }
+            return;
+        }
         if self.menu {
             if b == Button::Left {
                 self.menu_down = self.menu_at(x, y);
@@ -287,7 +463,11 @@ impl App {
             self.status_dirty = true;
         }
         if self.win.is_some() {
-            if self.btn_at(x, y) == Some(Btn::Games) {
+            let banner = self.win.as_ref().is_some_and(|w| w.done) && self.banner_btn.is_some_and(|r| r.contains(x, y));
+            if banner {
+                let b = self.last_win.map_or(self.board(), |(b, _)| b);
+                self.open_scores(b);
+            } else if self.btn_at(x, y) == Some(Btn::Games) {
                 self.btn_down = Some(Btn::Games);
                 self.status_dirty = true;
             } else {
@@ -359,12 +539,31 @@ impl App {
         if b != Button::Left {
             return;
         }
+        if self.scores_view.is_some() {
+            if let Some(btn) = self.score_down.take() {
+                self.scene_dirty = true;
+                if self.score_btn_at(x, y) == Some(btn) {
+                    match btn {
+                        ScoreBtn::Prev => self.page_scores(-1),
+                        ScoreBtn::Next => self.page_scores(1),
+                        ScoreBtn::Close => self.close_scores(),
+                        ScoreBtn::Reset if self.reset_armed => self.reset_scores(),
+                        ScoreBtn::Reset => self.reset_armed = true,
+                    }
+                }
+            }
+            return;
+        }
         if self.menu {
             if let Some(i) = self.menu_down.take() {
                 self.scene_dirty = true;
                 if self.menu_at(x, y) == Some(i) {
-                    let k = self.menu_btns[i].0;
-                    self.navigate(Some(k));
+                    if i == Kind::ALL.len() {
+                        self.action(Action::Scores);
+                    } else {
+                        let k = self.menu_btns[i].0;
+                        self.navigate(Some(k));
+                    }
                 }
             }
             return;
@@ -431,7 +630,7 @@ impl App {
 
     /// When the event loop should wake us next, if ever.
     pub fn next_wakeup(&self) -> Option<Instant> {
-        if self.menu {
+        if self.menu || self.scores_view.is_some() {
             return None;
         }
         if let Some(w) = &self.win {
@@ -443,7 +642,7 @@ impl App {
 
     /// Called when a wakeup is due. Returns true if a redraw is needed.
     pub fn on_timer(&mut self, now: Instant) -> bool {
-        if self.menu {
+        if self.menu || self.scores_view.is_some() {
             return false;
         }
         if let Some(w) = self.win.as_mut() {
@@ -473,7 +672,9 @@ impl App {
     /// Compose the frame to present, and report which parts of it changed.
     pub fn frame(&mut self) -> (&Img, Damage) {
         if self.scene_dirty {
-            if self.menu {
+            if self.scores_view.is_some() {
+                self.render_scores();
+            } else if self.menu {
                 self.render_menu();
             } else {
                 self.render_scene();
@@ -481,7 +682,7 @@ impl App {
             self.scene_dirty = false;
             self.status_dirty = false;
             self.canvas_dirty = true;
-        } else if self.status_dirty && !self.menu {
+        } else if self.status_dirty && !self.menu && self.scores_view.is_none() {
             self.render_status();
             self.status_dirty = false;
             let l = &self.layout;
@@ -502,7 +703,7 @@ impl App {
             }
             self.canvas_dirty = false;
             self.drag_drawn = None;
-            if self.win.as_ref().is_some_and(|w| w.done) {
+            if self.win.as_ref().is_some_and(|w| w.done) && self.scores_view.is_none() {
                 self.draw_banner();
             }
         }
@@ -574,10 +775,11 @@ impl App {
         let (word, n) = if g.kind.has_score() { ("Score", score) } else { ("Moves", g.s.moves as i32) };
         let full = match self.notice {
             Some(n) => n.to_string(),
+            None if self.new_best() => format!("You win!  {word}: {n}  Time: {time}   New high score!"),
             None if g.won() => format!("You win!  {word}: {n}  Time: {time}"),
             None => format!("{word}: {n}   Time: {time}"),
         };
-        let short = format!("{word}:{n} Time:{time}");
+        let short = if self.new_best() { format!("New best! {n}") } else { format!("{word}:{n} Time:{time}") };
         let tiny = format!("{n}  {time}s");
         let pad = 4 * fs;
         let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
@@ -634,7 +836,9 @@ impl App {
         };
         let bh = |u: i32| 34 * u;
         let gap = |u: i32| 5 * u;
-        let height = |u: i32| 21 * u + 10 * u + 4 * bh(u) + 3 * gap(u) + 10 * u + 7 * u;
+        let scores_label = "High scores";
+        // Title, buttons, hint, and the High scores button under the hint.
+        let height = |u: i32| 21 * u + 10 * u + 4 * bh(u) + 3 * gap(u) + 10 * u + 7 * u + 7 * u + 14 * u;
         let mut u = self.layout.fs.max(1);
         while u > 1 && (content_w(u) + 8 * u > w || height(u) + 8 * u > h || text_width(title, 3 * u) + 4 * u > w) {
             u -= 1;
@@ -669,6 +873,26 @@ impl App {
             let s = if down { u } else { 0 };
             self.scene.text(bx + 6 * u + s, y + 5 * u + s, 2 * u, 0, &names[i]);
             self.scene.text(bx + 6 * u + s, y + 23 * u + s, u, 0x30_30_30, k.blurb());
+            // The best result and wins in the top right corner, where the
+            // game's name leaves room for them.
+            let b = Board { kind: k, mode: self.mode_of(k) };
+            let t = &self.tables[self.board_index(b)];
+            let room = bw - 12 * u - text_width(&names[i], 2 * u) - 6 * u;
+            let best = t.top.first().map(|e| format!("Best {}", b.result(e.value)));
+            let won = (t.played > 0).then(|| {
+                let won = format!("Won {} of {}", t.won, t.played);
+                match k.mode_label(b.mode) {
+                    m if m.is_empty() => vec![won],
+                    m => vec![format!("{m}: {}", won.to_lowercase()), won],
+                }
+            });
+            let right = bx + bw - 6 * u + s;
+            if let Some(t) = best.filter(|t| text_width(t, u) <= room) {
+                self.scene.text(right - text_width(&t, u), y + 5 * u + s, u, 0, &t);
+            }
+            if let Some(t) = won.into_iter().flatten().find(|t| text_width(t, u) <= room) {
+                self.scene.text(right - text_width(&t, u), y + 14 * u + s, u, 0x30_30_30, &t);
+            }
             self.menu_btns.push((k, Rect { x: r.x - u, y: r.y - u, w: r.w + 2 * u, h: r.h + 2 * u }));
             y += bh(u) + gap(u);
         }
@@ -677,14 +901,22 @@ impl App {
         if hw <= w {
             self.scene.text((w - hw) / 2, y, u, 0xFF_FF_FF, hint);
         }
+        y += 7 * u + 7 * u;
+        let sw = text_width(scores_label, u) + 8 * u;
+        let r = Rect { x: (w - sw) / 2, y, w: sw, h: 13 * u };
+        let down = self.menu_down == Some(Kind::ALL.len());
+        Self::bevel(&mut self.scene, r, u, down);
+        let s = if down { u } else { 0 };
+        self.scene.text(r.x + 4 * u + s, r.y + 3 * u + s, u, 0, scores_label);
+        self.menu_scores = Some(Rect { x: r.x - u, y: r.y - u, w: r.w + 2 * u, h: r.h + 2 * u });
     }
 
     /// Where the win banner goes and its text size: as big as 1.5 times the
     /// status bar text, but small enough to fit on the table (phones in
     /// portrait are narrow).
-    fn banner_rect(l: &Layout, lines: &[&str]) -> (Rect, i32) {
+    fn banner_rect<S: AsRef<str>>(l: &Layout, lines: &[S]) -> (Rect, i32) {
         let size = |s: i32| {
-            let tw = lines.iter().map(|t| text_width(t, s)).max().unwrap_or(0);
+            let tw = lines.iter().map(|t| text_width(t.as_ref(), s)).max().unwrap_or(0);
             (tw + 16 * s, lines.len() as i32 * 10 * s + 10 * s)
         };
         let mut s = (l.fs * 3 / 2).max(1);
@@ -698,10 +930,32 @@ impl App {
         (Rect { x: (l.w - bw) / 2, y: (l.table_h - bh) / 2, w: bw, h: bh }, s)
     }
 
+    /// The win banner's lines and their colours. The last two lines are left
+    /// empty for the High scores button.
+    fn banner_lines(&self) -> Vec<(String, u32)> {
+        let mut v = vec![("Congratulations, you win!".to_string(), 0), (String::new(), 0)];
+        if let Some((b, rank)) = self.last_win {
+            match rank {
+                Some(0) => v.push(("New high score!".into(), NAVY)),
+                Some(r) => v.push((format!("{} on the high-score list.", scores::ordinal(r + 1)), NAVY)),
+                None => {}
+            }
+            let t = &self.tables[self.board_index(b)];
+            v.push((format!("Won {} of {}   Streak {}", t.won, t.played, t.streak), 0));
+            v.push((String::new(), 0));
+        }
+        v.push(("Click or press F2 to deal again.".into(), 0));
+        if self.last_win.is_some() {
+            v.extend([(String::new(), 0), (String::new(), 0)]);
+        }
+        v
+    }
+
     fn draw_banner(&mut self) {
         let l = &self.layout;
-        let lines = ["Congratulations, you win!", "", "Click or press F2 to deal again."];
-        let (Rect { x: bx, y: by, w: bw, h: bh }, s) = Self::banner_rect(l, &lines);
+        let lines = self.banner_lines();
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        let (Rect { x: bx, y: by, w: bw, h: bh }, s) = Self::banner_rect(l, &texts);
         self.damage.add(Rect { x: bx, y: by, w: bw + s, h: bh + s });
         let c = &mut self.canvas;
         c.fill_rect(bx + s, by + s, bw, bh, 0x00_00_00);
@@ -710,11 +964,151 @@ impl App {
         c.fill_rect(bx, by, s, bh, 0xFF_FF_FF);
         c.fill_rect(bx, by + bh - s, bw, s, 0x80_80_80);
         c.fill_rect(bx + bw - s, by, s, bh, 0x80_80_80);
-        for (i, t) in lines.iter().enumerate() {
+        for (i, (t, col)) in lines.iter().enumerate() {
             let x = bx + (bw - text_width(t, s)) / 2;
-            c.text(x, by + 8 * s + i as i32 * 10 * s, s, 0, t);
+            c.text(x, by + 8 * s + i as i32 * 10 * s, s, *col, t);
+        }
+        self.banner_btn = None;
+        if self.last_win.is_some() {
+            let label = "High scores";
+            let w = text_width(label, s) + 8 * s;
+            let r = Rect { x: bx + (bw - w) / 2, y: by + 8 * s + (lines.len() as i32 - 2) * 10 * s + s, w, h: 13 * s };
+            Self::bevel(c, r, s, false);
+            c.text(r.x + 4 * s, r.y + 3 * s, s, 0, label);
+            self.banner_btn = Some(Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s });
         }
     }
+
+    /// The high-score screen: a game picker, the table, the statistics and
+    /// a Reset and a Close button, in a grey window on the felt.
+    fn render_scores(&mut self) {
+        let (w, h) = (self.layout.w, self.layout.h);
+        self.scene.fill_rect(0, 0, w, h, FELT);
+        let Some(i) = self.scores_view else { return };
+        let b = self.boards[i];
+        let t = self.tables[i].clone();
+        let fresh = match self.last_win {
+            Some((lb, Some(r))) if lb == b && self.game.won() => Some(r),
+            _ => None,
+        };
+
+        // Sizes are in text units `u`; columns are in characters (6u).
+        const COLS: [i32; 4] = [1, 6, 14, 22];
+        const CHARS: i32 = 38;
+        let rows = scores::KEEP as i32 + 1;
+        let table_w = |u: i32| CHARS * 6 * u + 4 * u;
+        let panel_w = |u: i32| table_w(u) + 12 * u;
+        let stats = [
+            format!("Played {}   Won {}   Streak {}   Longest streak {}", t.played, t.won, t.streak, t.best_streak),
+            format!("Played {}   Won {}", t.played, t.won),
+            format!("Streak {}   Longest {}", t.streak, t.best_streak),
+        ];
+        let stat_lines = |u: i32| if text_width(&stats[0], u) <= table_w(u) { 1 } else { 2 };
+        let panel_h = |u: i32| 6 * u + 13 * u + 8 * u + (rows * 12 * u + 4 * u) + 8 * u + stat_lines(u) * 11 * u + 6 * u + 13 * u + 7 * u;
+        let total = |u: i32| 21 * u + 9 * u + panel_h(u) + 9 * u + 7 * u;
+        let mut u = self.layout.fs.max(1);
+        while u > 1 && (panel_w(u) + 4 * u > w || total(u) + 2 * u > h) {
+            u -= 1;
+        }
+
+        let mut y = ((h - total(u)) / 2).max(0);
+        let title = "High Scores";
+        let tw = text_width(title, 3 * u);
+        self.scene.text((w - tw) / 2 + u, y + u, 3 * u, 0x00_30_00, title);
+        self.scene.text((w - tw) / 2, y, 3 * u, 0xFF_FF_FF, title);
+        y += 21 * u + 9 * u;
+
+        let (pw, ph) = (panel_w(u), panel_h(u));
+        let px = (w - pw) / 2;
+        let img = &mut self.scene;
+        img.fill_rect(px + u, y + u, pw, ph, 0);
+        Self::bevel(img, Rect { x: px, y, w: pw, h: ph }, u, false);
+        let mut iy = y + 6 * u;
+        self.score_btns.clear();
+        let down = self.score_down;
+        let mut button = |img: &mut Img, btn: ScoreBtn, x: i32, y: i32, label: &str| {
+            let r = Rect { x, y, w: text_width(label, u) + 8 * u, h: 13 * u };
+            let d = down == Some(btn);
+            Self::bevel(img, r, u, d);
+            let s = if d { u } else { 0 };
+            img.text(x + 4 * u + s, y + 3 * u + s, u, 0, label);
+            self.score_btns.push((btn, Rect { x: r.x - u, y: r.y - u, w: r.w + 2 * u, h: r.h + 2 * u }));
+            r.w
+        };
+        let sunken = |img: &mut Img, r: Rect| {
+            img.fill_rect(r.x, r.y, r.w, r.h, 0xFF_FF_FF);
+            img.fill_rect(r.x, r.y, r.w, u, 0x80_80_80);
+            img.fill_rect(r.x, r.y, u, r.h, 0x80_80_80);
+        };
+
+        // Prev [ Klondike - Draw 3 ] Next
+        let tx = px + 6 * u;
+        let tww = table_w(u);
+        let prev_w = button(img, ScoreBtn::Prev, tx, iy, "Prev");
+        let next_w = text_width("Next", u) + 8 * u;
+        button(img, ScoreBtn::Next, tx + tww - next_w, iy, "Next");
+        let field = Rect { x: tx + prev_w + 4 * u, y: iy, w: tww - prev_w - next_w - 8 * u, h: 13 * u };
+        sunken(img, field);
+        let name = b.name();
+        img.text(field.x + (field.w - text_width(&name, u)) / 2, iy + 3 * u, u, 0, &name);
+        iy += 13 * u + 8 * u;
+
+        // The table: a header row, then one row per result.
+        let th = rows * 12 * u + 4 * u;
+        sunken(img, Rect { x: tx, y: iy, w: tww, h: th });
+        img.fill_rect(tx + u, iy + u, tww - u, 12 * u, GREY);
+        img.fill_rect(tx + u, iy + 13 * u, tww - u, u, 0x80_80_80);
+        let col = |c: usize| tx + 2 * u + COLS[c] * 6 * u;
+        let value_hdr = if b.fewer_is_better() { "Moves" } else { "Score" };
+        for (c, label) in ["No.", value_hdr, "Time", "Date"].into_iter().enumerate() {
+            img.text(col(c), iy + 3 * u, u, 0, label);
+        }
+        let mut ry = iy + 12 * u + 5 * u;
+        if t.top.is_empty() {
+            let msg = "No wins yet.";
+            img.text(tx + (tww - text_width(msg, u)) / 2, iy + th / 2, u, 0x30_30_30, msg);
+        }
+        for (r, e) in t.top.iter().enumerate() {
+            let fg = if fresh == Some(r) { 0xFF_FF_FF } else { 0 };
+            if fresh == Some(r) {
+                img.fill_rect(tx + 2 * u, ry - 2 * u, tww - 4 * u, 11 * u, NAVY);
+                img.text(tx + tww - 4 * u - text_width("New", u), ry, u, 0xFF_FF_00, "New");
+            }
+            let cells = [format!("{:>2}.", r + 1), e.value.to_string(), scores::clock(e.secs), scores::date(e.when)];
+            for (c, text) in cells.iter().enumerate() {
+                img.text(col(c), ry, u, fg, text);
+            }
+            ry += 12 * u;
+        }
+        iy += th + 8 * u;
+
+        let lines: &[String] = if stat_lines(u) == 1 { &stats[..1] } else { &stats[1..] };
+        for line in lines {
+            img.text(px + (pw - text_width(line, u)) / 2, iy, u, 0, line);
+            iy += 11 * u;
+        }
+        iy += 6 * u;
+
+        let reset = if self.reset_armed { "Confirm" } else { "Reset" };
+        let (rw, cw, gap) = (text_width(reset, u) + 8 * u, text_width("Close", u) + 8 * u, 6 * u);
+        let bx = px + (pw - rw - cw - gap) / 2;
+        button(img, ScoreBtn::Reset, bx, iy, reset);
+        button(img, ScoreBtn::Close, bx + rw + gap, iy, "Close");
+
+        let hint = if self.reset_armed {
+            "Press Confirm to clear this table"
+        } else {
+            "Left/Right change game   Esc back"
+        };
+        let hw = text_width(hint, u);
+        if hw <= w {
+            img.text((w - hw) / 2, y + ph + 9 * u, u, 0xFF_FF_FF, hint);
+        }
+    }
+}
+
+fn load_table(b: Board) -> Table {
+    platform::load(&b.key()).map(|t| Table::from_text(&t)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -813,9 +1207,171 @@ mod tests {
             let (r, s) = App::banner_rect(&l, &lines);
             assert!(r.x >= 0 && r.y >= 0 && r.x + r.w + s <= w && r.y + r.h + s <= l.table_h, "{w}x{h}: {r:?}");
         }
+        let mut app = App::new(1080, 2200, 3.0, Some(Kind::Klondike));
+        win_klondike(&mut app, 3);
+        let (r, s) = App::banner_rect(&app.layout, &app.banner_lines().iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>());
+        assert!(r.x >= 0 && r.x + r.w + s <= 1080 && r.y + r.h + s <= app.layout.table_h);
         // Big windows keep the big text.
         let l = Layout::new(820, 640, 1.0, Kind::Klondike);
         assert_eq!(App::banner_rect(&l, &lines).1, (l.fs * 3 / 2).max(1));
+    }
+
+    /// Put a Klondike game one auto-play away from winning, and win it.
+    fn win_klondike(app: &mut App, mode: u8) {
+        let mut g = Game::new(Kind::Klondike, mode, &mut Rng::new(9));
+        g.s = crate::game::State::empty(Kind::Klondike);
+        for s in 0..4u8 {
+            for r in (1..=13u8).rev() {
+                g.s.tableau[s as usize].push(Card { suit: s, rank: r, up: true });
+            }
+        }
+        app.game = g;
+        app.counted = false;
+        app.last_win = None;
+        app.auto_play();
+        assert!(app.game.won());
+    }
+
+    fn finish_win_animation(app: &mut App) {
+        // The animation waits for a pending redraw before it moves on.
+        app.frame();
+        let mut t = Instant::now();
+        for _ in 0..100_000 {
+            if app.win.as_ref().unwrap().done {
+                break;
+            }
+            t += Duration::from_millis(16);
+            if app.on_timer(t) && (app.scene_dirty || app.canvas_dirty) {
+                app.frame();
+            }
+        }
+        assert!(app.win.as_ref().unwrap().done);
+        app.frame();
+    }
+
+    #[test]
+    fn wins_are_recorded_and_kept() {
+        let mut app = App::new(820, 640, 1.0, Some(Kind::Klondike));
+        let draw3 = Board { kind: Kind::Klondike, mode: 3 };
+        win_klondike(&mut app, 3);
+        assert_eq!(app.last_win, Some((draw3, Some(0))));
+        let t = &app.tables[app.board_index(draw3)];
+        assert_eq!((t.played, t.won, t.streak, t.top.len()), (1, 1, 1, 1));
+        assert_eq!(t.top[0].value, app.game.score() as u32);
+        // It was saved, and a fresh start reads it back.
+        assert!(crate::platform::load("scores-klondike-3").unwrap().contains("won 1"));
+        assert_eq!(App::new(820, 640, 1.0, None).tables[0], app.tables[0]);
+        // Draw one is a separate table.
+        assert_eq!(app.tables[app.board_index(Board { kind: Kind::Klondike, mode: 1 })], Table::default());
+
+        // The banner says so and has a High scores button.
+        let lines = app.banner_lines();
+        assert!(lines.iter().any(|(t, _)| t == "New high score!"));
+        assert!(lines.iter().any(|(t, _)| t == "Won 1 of 1   Streak 1"));
+        finish_win_animation(&mut app);
+        save(app.frame().0, "win_high_score");
+        let r = app.banner_btn.expect("banner button");
+        click(&mut app, (r.x + r.w / 2, r.y + r.h / 2));
+        assert_eq!(app.scores_view, Some(app.board_index(draw3)));
+        assert!(app.win.is_some(), "the won game stays behind the high-score screen");
+        save(app.frame().0, "scores_after_win");
+        app.action(Action::Cancel);
+        assert_eq!(app.scores_view, None);
+        app.frame();
+        assert!(app.banner_btn.is_some());
+
+        // A second win ranks below the first only if it scored less.
+        app.action(Action::NewGame);
+        assert_eq!(app.last_win, None);
+        win_klondike(&mut app, 3);
+        let t = &app.tables[app.board_index(draw3)];
+        assert_eq!((t.played, t.won, t.streak, t.top.len()), (2, 2, 2, 2));
+
+        // A started game that is given up ends the streak once the next
+        // one starts.
+        for _ in 0..2 {
+            app.action(Action::NewGame);
+            assert!(app.game.draw());
+            app.after_move();
+        }
+        let t = &app.tables[app.board_index(draw3)];
+        assert_eq!((t.played, t.won, t.streak, t.best_streak), (4, 2, 0, 2));
+        // Moving again in the same game doesn't count it twice.
+        app.game.draw();
+        app.after_move();
+        assert_eq!(app.tables[app.board_index(draw3)].played, 4);
+    }
+
+    #[test]
+    fn high_score_screen() {
+        for (w, h, scale) in [(820, 640, 1.0), (1080, 2200, 3.0), (400, 320, 1.0), (2560, 1440, 2.0)] {
+            let mut app = App::new(w, h, scale, None);
+            app.frame();
+            let r = app.menu_scores.expect("menu has a High scores button");
+            assert!(r.x >= 0 && r.x + r.w <= w && r.y >= 0 && r.y + r.h <= h, "{w}x{h}: {r:?}");
+            assert!(app.menu_btns.iter().all(|(_, b)| b.y + b.h <= r.y), "{w}x{h}: overlaps the games");
+            click(&mut app, (r.x + r.w / 2, r.y + r.h / 2));
+            assert_eq!(app.scores_view, Some(0));
+            app.frame();
+            for (b, r) in &app.score_btns {
+                assert!(r.x >= 0 && r.x + r.w <= w && r.y >= 0 && r.y + r.h <= h, "{w}x{h}: {b:?} {r:?}");
+            }
+            save(app.frame().0, &format!("scores_empty_{w}x{h}"));
+            app.action(Action::Cancel);
+            assert!(app.scores_view.is_none() && app.current().is_none());
+        }
+
+        let mut app = App::new(820, 640, 1.0, Some(Kind::Klondike));
+        win_klondike(&mut app, 3);
+        app.action(Action::NewGame);
+        // H in a game opens the table of the game being played.
+        app.action(Action::Scores);
+        assert_eq!(app.scores_view, Some(0));
+        // Paging wraps around both ways.
+        app.action(Action::Prev);
+        assert_eq!(app.boards[app.scores_view.unwrap()].kind, Kind::Yukon);
+        app.action(Action::Next);
+        app.action(Action::Next);
+        assert_eq!(app.boards[app.scores_view.unwrap()].name(), "Klondike - Draw 1");
+        app.action(Action::Prev);
+        // Other keys do nothing here, and the clock doesn't tick.
+        app.action(Action::NewGame);
+        assert_eq!(app.scores_view, Some(0));
+        assert!(app.next_wakeup().is_none());
+        app.frame();
+
+        // Reset asks first.
+        let press = |app: &mut App, b: ScoreBtn| {
+            let r = app.score_btns.iter().find(|(x, _)| *x == b).unwrap().1;
+            click(app, (r.x + r.w / 2, r.y + r.h / 2));
+            app.frame();
+        };
+        press(&mut app, ScoreBtn::Reset);
+        assert!(app.reset_armed);
+        assert_eq!(app.tables[0].won, 1);
+        press(&mut app, ScoreBtn::Next);
+        assert!(!app.reset_armed, "paging cancels a reset");
+        press(&mut app, ScoreBtn::Prev);
+        press(&mut app, ScoreBtn::Reset);
+        press(&mut app, ScoreBtn::Reset);
+        assert_eq!(app.tables[0], Table::default());
+        assert_eq!(crate::platform::load("scores-klondike-3").map(|t| Table::from_text(&t)), Some(Table::default()));
+        press(&mut app, ScoreBtn::Close);
+        assert_eq!(app.scores_view, None);
+        assert_eq!(app.current(), Some(Kind::Klondike));
+    }
+
+    #[test]
+    fn menu_shows_best_results() {
+        let mut app = App::new(820, 640, 1.0, Some(Kind::Klondike));
+        win_klondike(&mut app, 3);
+        app.action(Action::Cancel);
+        let with = app.frame().0.px.clone();
+        save(app.frame().0, "menu_with_scores");
+        crate::platform::save("scores-klondike-3", "");
+        app.show(None);
+        assert_eq!(app.tables[0], Table::default());
+        assert!(app.frame().0.px != with, "the best result is drawn on the menu");
     }
 
     fn button(app: &App, b: Btn) -> (i32, i32) {

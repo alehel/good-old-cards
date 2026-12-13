@@ -15,6 +15,7 @@ mod game;
 mod layout;
 mod platform;
 mod render;
+mod scores;
 mod winanim;
 
 use std::collections::VecDeque;
@@ -240,9 +241,12 @@ impl ApplicationHandler for Shell {
                     Key::Named(NamedKey::F3) => Action::NextMode,
                     Key::Named(NamedKey::Escape) => Action::Cancel,
                     Key::Named(NamedKey::Backspace) => Action::Undo,
+                    Key::Named(NamedKey::ArrowLeft) => Action::Prev,
+                    Key::Named(NamedKey::ArrowRight) => Action::Next,
                     Key::Character(c) if cmd && c.eq_ignore_ascii_case("z") => Action::Undo,
                     Key::Character(c) if cmd && c.eq_ignore_ascii_case("n") => Action::NewGame,
                     Key::Character(c) if c.eq_ignore_ascii_case("a") => Action::AutoPlay,
+                    Key::Character(c) if c.eq_ignore_ascii_case("h") => Action::Scores,
                     Key::Character(c) if matches!(c, "1" | "2" | "3" | "4") => {
                         Action::Pick(c.parse::<usize>().unwrap() - 1)
                     }

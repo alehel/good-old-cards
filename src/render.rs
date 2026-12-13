@@ -158,6 +158,10 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
     pub fn union(self, o: Rect) -> Rect {
         let (x0, y0) = (self.x.min(o.x), self.y.min(o.y));
         let (x1, y1) = ((self.x + self.w).max(o.x + o.w), (self.y + self.h).max(o.y + o.h));

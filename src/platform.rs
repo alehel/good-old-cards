@@ -5,6 +5,9 @@
 //! works; the site root shows the menu. On the desktop the last game played
 //! is kept in a small settings file, so the menu only shows on first start
 //! (or with `good-old-cards menu`); a game name on the command line picks it.
+//!
+//! High scores are kept by `load` and `save`: in the browser's local
+//! storage, or as small files next to the settings on the desktop.
 
 use crate::game::Kind;
 
@@ -74,6 +77,30 @@ mod imp {
         POPPED.with(|p| p.replace(false)).then(start_game)
     }
 
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.local_storage().ok()?
+    }
+
+    /// Keys are prefixed: on GitHub Pages every project of a user shares
+    /// one origin, and so one local storage.
+    fn storage_key(key: &str) -> String {
+        format!("good-old-cards:{key}")
+    }
+
+    // Storage can be missing or refuse writes (private browsing, full
+    // quota, turned off); then nothing is kept.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn load(key: &str) -> Option<String> {
+        storage()?.get_item(&storage_key(key)).ok()?
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn save(key: &str, value: &str) {
+        if let Some(s) = storage() {
+            let _ = s.set_item(&storage_key(key), value);
+        }
+    }
+
     /// The browser tab's title (winit only titles the canvas element).
     pub fn set_title(_window: &Window, title: &str) {
         if let Some(d) = web_sys::window().and_then(|w| w.document()) {
@@ -89,7 +116,7 @@ mod imp {
     use std::rc::Rc;
     use winit::window::Window;
 
-    fn settings_file() -> Option<PathBuf> {
+    fn settings_dir() -> Option<PathBuf> {
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let dir = if cfg!(windows) {
             env("APPDATA")?
@@ -98,7 +125,23 @@ mod imp {
         } else {
             env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")))?
         };
-        Some(dir.join("good-old-cards").join("last-game"))
+        Some(dir.join("good-old-cards"))
+    }
+
+    fn settings_file() -> Option<PathBuf> {
+        Some(settings_dir()?.join("last-game"))
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn load(key: &str) -> Option<String> {
+        std::fs::read_to_string(settings_dir()?.join(key)).ok()
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn save(key: &str, value: &str) {
+        let Some(dir) = settings_dir() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(key), value);
     }
 
     pub fn start_game() -> Option<Kind> {
@@ -131,6 +174,28 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Tests keep scores in memory, per test thread, instead of on disk.
+#[cfg(test)]
+mod memory {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static STORE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    }
+
+    pub fn load(key: &str) -> Option<String> {
+        STORE.with(|s| s.borrow().get(key).cloned())
+    }
+
+    pub fn save(key: &str, value: &str) {
+        STORE.with(|s| s.borrow_mut().insert(key.to_string(), value.to_string()));
+    }
+}
+
+#[cfg(test)]
+pub use memory::{load, save};
 
 #[cfg(test)]
 mod tests {

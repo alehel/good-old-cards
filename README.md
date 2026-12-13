@@ -93,6 +93,8 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
 | Klondike: switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 | Spider: switch between 1 suit (the default), 2 and 4 suits (starts a new game) | `F3` |
+| High scores | The **High scores** button on the menu or the win banner, or `H` |
+| High scores: the previous or next game's table | **Prev** / **Next**, or `←` / `→` |
 
 Some moves depend on the game:
 
@@ -120,13 +122,28 @@ Klondike and Yukon scoring uses the standard rules:
 Spider starts at 500 points, loses one per move or deal, and gains 100 for each finished run. FreeCell counts moves
 instead of points.
 
+### High scores
+
+Each game keeps its ten best wins, with the time and date (UTC), plus how many games were played and won and the
+current and longest winning streaks. Klondike draw-one and draw-three have separate tables, as do Spider's 1, 2 and 4
+suits. FreeCell ranks by fewest moves; the others by score. Equal results go to the faster game.
+
+A game counts as played from its first move. Starting another game without winning it ends the streak.
+
+The menu shows each game's best result and win count, and the win banner says where a new result landed. **Reset**
+on the high-score screen clears one table after a second press.
+
+The browser version keeps the tables in the site's local storage (keys starting with `good-old-cards:`), so they
+stay with that browser on that device. The desktop app keeps them as `scores-*` files next to `last-game`.
+
 ## Code layout
 
 | File | Contents |
 | --- | --- |
 | `src/game.rs` | Rules, scoring and undo for every game. No rendering. |
 | `src/app.rs` | The menu, input handling, scene drawing and timers. Doesn't depend on the window system. |
-| `src/platform.rs` | Which game to start: the page address on the web, the settings file or command line on the desktop |
+| `src/platform.rs` | Which game to start: the page address on the web, the settings file or command line on the desktop. Where high scores are stored. |
+| `src/scores.rs` | High-score tables and statistics: ranking, streaks and the text format they are saved in |
 | `src/art.rs` | Card faces, back and slots, drawn with anti-aliasing |
 | `src/winanim.rs` | The win cascade |
 | `src/layout.rs` | Positions that scale with the window size |
