@@ -1175,6 +1175,7 @@ impl App {
         };
         let short = if self.new_best() { format!("New best! {n}") } else { format!("{word}:{n} Time:{time}") };
         let tiny = format!("{n}  {time}s");
+        let tinier = n.to_string();
         let pad = 4 * fs;
         // Right to left: New Game, Games, Help and Undo. Where they don't
         // all fit (phones), a single "..." button opens them as a menu.
@@ -1193,10 +1194,13 @@ impl App {
             (&short, &brief[..]),
             (&full, &compact[..]),
             (&short, &compact[..]),
+            (&tiny, &compact[..]),
         ]
         .into_iter()
         .find(|(t, b)| fits(t, b))
-        .unwrap_or((&tiny, &compact[..]));
+        // Big scores on narrow phones (a Klondike win scores 520) leave no
+        // room for the time without running under the "..." button.
+        .unwrap_or((&tinier, &compact[..]));
         self.scene.text(pad, ty, fs, 0, left);
 
         // Bevelled buttons at the right end of the bar.

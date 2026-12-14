@@ -22,6 +22,19 @@ struct Bouncer {
     vy: f32,
 }
 
+/// Classic tables are about this many card-width units (cw / 71) from the
+/// top to where a card lands.
+const CLASSIC_FALL: f32 = 400.0;
+
+/// Scale for gravity and vertical speeds. Card size follows the width, so on
+/// tall screens (phones held upright) the table is far deeper than classic in
+/// card units: cards would fall slowly and leave the screen before their first
+/// bounce. There gravity scales with the table's depth instead, which keeps
+/// the arcs' shape; elsewhere it stays tied to the card size.
+fn fall_scale(s: f32, floor: f32) -> f32 {
+    s.max(floor / CLASSIC_FALL)
+}
+
 pub struct WinAnim {
     next_f: usize,
     cur: Option<Bouncer>,
@@ -52,14 +65,15 @@ impl WinAnim {
 
         let s = l.cw as f32 / 71.0; // scale relative to the classic card width
         let floor = (l.table_h - l.ch) as f32;
+        let sy = fall_scale(s, floor);
         for _ in 0..steps {
-            if self.cur.is_none() && !self.launch(g, l, art, canvas, rng, s) {
+            if self.cur.is_none() && !self.launch(g, l, art, canvas, rng, s, sy) {
                 self.done = true;
                 break;
             }
             let b = self.cur.as_mut().unwrap();
             b.x += b.vx;
-            b.vy += 0.06 * s;
+            b.vy += 0.06 * sy;
             b.y += b.vy;
             if b.y > floor {
                 b.y = floor;
@@ -76,7 +90,8 @@ impl WinAnim {
         drawn
     }
 
-    fn launch(&mut self, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng, s: f32) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn launch(&mut self, g: &mut Game, l: &Layout, art: &CardArt, canvas: &mut Img, rng: &mut Rng, s: f32, sy: f32) -> bool {
         let n = g.s.foundations.len();
         for k in 0..n {
             let f = (self.next_f + n - k) % n;
@@ -94,10 +109,33 @@ impl WinAnim {
                 x: x as f32,
                 y: y as f32,
                 vx: dir * rng.range(1.8, 4.6) * s,
-                vy: -rng.range(0.0, 5.0) * s,
+                vy: -rng.range(0.0, 5.0) * sy,
             });
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::Kind;
+
+    #[test]
+    fn tall_tables_get_stronger_gravity() {
+        let fall = |w, h, scale| {
+            let l = Layout::new(w, h, scale, Kind::Klondike);
+            let s = l.cw as f32 / 71.0;
+            let sy = fall_scale(s, (l.table_h - l.ch) as f32);
+            (s, sy, (l.table_h - l.ch) as f32 / sy)
+        };
+        // Desktop: gravity follows the card size, as before.
+        let (s, sy, _) = fall(1000, 760, 1.0);
+        assert_eq!(s, sy);
+        // A phone held upright: the fall is no deeper than classic in
+        // gravity units, so cards bounce before leaving the screen.
+        let (s, sy, depth) = fall(1080, 2400, 2.625);
+        assert!(sy > s && depth <= CLASSIC_FALL + 1.0, "{s} {sy} {depth}");
     }
 }
