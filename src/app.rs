@@ -41,13 +41,21 @@ pub enum Button {
     Right,
 }
 
-/// The buttons in the status bar.
+/// The "..." button in the status bar, and the items of the pop-up menu
+/// it opens.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Btn {
-    New,
-    Games,
+    More,
     Help,
+    Games,
+    New,
+    Undo,
 }
+
+/// The pop-up menu's items, top to bottom: Undo, used most, sits nearest
+/// the "..." button.
+const POPUP: [(Btn, &str, &str); 4] =
+    [(Btn::Help, "Help", "F1"), (Btn::Games, "Games", "Esc"), (Btn::New, "New Game", "F2"), (Btn::Undo, "Undo", "Ctrl+Z")];
 
 /// Where the rules panel was last drawn, for scrolling it.
 struct HelpView {
@@ -130,7 +138,13 @@ pub struct App {
     damage: Damage,
     /// The status-bar buttons, as last drawn.
     buttons: Vec<(Btn, Rect)>,
-    /// A button held down (they act on release, like real buttons).
+    /// The pop-up menu of the "..." button is open.
+    popup: bool,
+    /// Its panel and items, as last drawn.
+    popup_panel: Option<Rect>,
+    popup_btns: Vec<(Btn, Rect)>,
+    /// A button or pop-up item held down (they act on release, like real
+    /// buttons).
     btn_down: Option<Btn>,
     /// A message shown in the status bar until the next click.
     notice: Option<&'static str>,
@@ -193,6 +207,9 @@ impl App {
             drag_drawn: None,
             damage: Damage::Full,
             buttons: Vec::new(),
+            popup: false,
+            popup_panel: None,
+            popup_btns: Vec::new(),
             btn_down: None,
             notice: None,
             boards: Board::all(),
@@ -243,6 +260,7 @@ impl App {
     fn open_scores(&mut self, b: Board) {
         self.reload_tables();
         self.close_help();
+        self.close_popup();
         self.scores_view = Some(self.board_index(b));
         self.score_down = None;
         self.reset_armed = false;
@@ -355,6 +373,7 @@ impl App {
         self.notice = None;
         self.scores_view = None;
         self.close_help();
+        self.close_popup();
         match kind {
             None => {
                 self.menu = true;
@@ -386,6 +405,8 @@ impl App {
     // ------------------------------------------------------------- input ---
 
     pub fn action(&mut self, a: Action) {
+        // Any key that does something closes the pop-up menu first.
+        self.close_popup();
         if self.scores_view.is_some() {
             match a {
                 Action::Scores | Action::Cancel => self.close_scores(),
@@ -465,6 +486,32 @@ impl App {
         }
     }
 
+    fn close_popup(&mut self) {
+        if self.popup {
+            self.popup = false;
+            self.popup_panel = None;
+            self.popup_btns.clear();
+            if matches!(self.btn_down, Some(b) if b != Btn::More) {
+                self.btn_down = None;
+            }
+            self.scene_dirty = true;
+        }
+    }
+
+    /// Can this pop-up item be used right now? Undo and Help wait while the
+    /// cards are bouncing.
+    fn item_enabled(&self, b: Btn) -> bool {
+        match b {
+            Btn::Undo => self.win.is_none() && self.game.can_undo(),
+            Btn::Help => self.win.is_none(),
+            _ => true,
+        }
+    }
+
+    fn popup_at(&self, x: i32, y: i32) -> Option<Btn> {
+        self.popup_btns.iter().find(|(_, r)| r.contains(x, y)).map(|&(b, _)| b)
+    }
+
     fn close_help(&mut self) {
         self.help = false;
         self.help_drag = None;
@@ -497,6 +544,7 @@ impl App {
         self.counted = false;
         self.last_win = None;
         self.close_help();
+        self.close_popup();
         self.scene_dirty = true;
     }
 
@@ -552,6 +600,29 @@ impl App {
         if self.notice.take().is_some() {
             self.status_dirty = true;
         }
+        // While the pop-up menu is open, a click picks an item, or closes it
+        // (the "..." button included) without touching the cards.
+        if self.popup {
+            if b == Button::Left {
+                if let Some(item) = self.popup_at(x, y) {
+                    if self.item_enabled(item) {
+                        self.btn_down = Some(item);
+                        self.scene_dirty = true;
+                    }
+                    return;
+                }
+                if self.btn_at(x, y) == Some(Btn::More) {
+                    self.btn_down = Some(Btn::More);
+                    self.status_dirty = true;
+                    return;
+                }
+                if self.popup_panel.is_some_and(|r| r.contains(x, y)) {
+                    return;
+                }
+            }
+            self.close_popup();
+            return;
+        }
         // A click anywhere, the Help button included, closes the rules. When
         // they scroll, the panel can be dragged instead, and a click on it
         // closes it when the button comes up without having moved.
@@ -572,15 +643,18 @@ impl App {
                 return;
             }
             self.close_help();
-            return;
+            // The "..." button still opens the pop-up menu.
+            if b != Button::Left || self.btn_at(x, y) != Some(Btn::More) {
+                return;
+            }
         }
         if self.win.is_some() {
             let banner = self.win.as_ref().is_some_and(|w| w.done) && self.banner_btn.is_some_and(|r| r.contains(x, y));
             if banner {
                 let b = self.last_win.map_or(self.board(), |(b, _)| b);
                 self.open_scores(b);
-            } else if self.btn_at(x, y) == Some(Btn::Games) {
-                self.btn_down = Some(Btn::Games);
+            } else if let Some(btn) = self.btn_at(x, y).filter(|&b| matches!(b, Btn::More | Btn::Games)) {
+                self.btn_down = Some(btn);
                 self.status_dirty = true;
             } else {
                 self.new_game();
@@ -590,8 +664,10 @@ impl App {
         if b == Button::Left && self.drag.is_none()
             && let Some(btn) = self.btn_at(x, y)
         {
-            self.btn_down = Some(btn);
-            self.status_dirty = true;
+            if self.item_enabled(btn) {
+                self.btn_down = Some(btn);
+                self.status_dirty = true;
+            }
             return;
         }
         if b == Button::Right {
@@ -704,12 +780,34 @@ impl App {
             return;
         }
         if let Some(btn) = self.btn_down.take() {
-            self.status_dirty = true;
-            if self.btn_at(x, y) == Some(btn) {
+            if btn == Btn::More {
+                self.status_dirty = true;
+                if self.btn_at(x, y) == Some(Btn::More) {
+                    if self.popup {
+                        self.close_popup();
+                    } else {
+                        self.popup = true;
+                        self.scene_dirty = true;
+                    }
+                }
+                return;
+            }
+            // An item of the "..." menu, or a button in a wide status bar.
+            let hit = if self.popup {
+                self.scene_dirty = true;
+                self.popup_at(x, y)
+            } else {
+                self.status_dirty = true;
+                self.btn_at(x, y)
+            };
+            if hit == Some(btn) {
+                self.close_popup();
                 match btn {
+                    Btn::Undo => self.action(Action::Undo),
                     Btn::New => self.new_game(),
                     Btn::Games => self.navigate(None),
                     Btn::Help => self.action(Action::Help),
+                    Btn::More => {}
                 }
             }
             return;
@@ -770,7 +868,8 @@ impl App {
             return None;
         }
         if let Some(w) = &self.win {
-            return (!w.done).then_some(w.next_tick);
+            // The cards hold still while the pop-up menu is open over them.
+            return (!w.done && !self.popup).then_some(w.next_tick);
         }
         let start = self.game.started_at().filter(|_| self.game.running())?;
         Some(start + Duration::from_secs(self.game.elapsed() + 1))
@@ -782,6 +881,9 @@ impl App {
             return false;
         }
         if let Some(w) = self.win.as_mut() {
+            if self.popup {
+                return false;
+            }
             if self.canvas_dirty || self.scene_dirty {
                 return true;
             }
@@ -896,6 +998,62 @@ impl App {
             self.render_help();
         }
         self.render_status();
+        if self.popup {
+            self.render_popup();
+        }
+    }
+
+    /// The "..." button's menu: a raised panel of buttons standing on the
+    /// status bar at the right, over the table. Wide windows also show each
+    /// item's shortcut.
+    fn render_popup(&mut self) {
+        let l = &self.layout;
+        let fs = l.fs;
+        let label_w = POPUP.iter().map(|(_, t, _)| text_width(t, fs)).max().unwrap_or(0);
+        let key_w = POPUP.iter().map(|(_, _, k)| text_width(k, fs)).max().unwrap_or(0);
+        let with_keys = label_w + 8 * fs + key_w + 8 * fs;
+        let keys = with_keys + 6 * fs <= l.w / 2;
+        let iw = if keys { with_keys } else { label_w + 8 * fs };
+        // As wide as the "..." button at least, and as tall as it.
+        let more = self.buttons.iter().find(|(b, _)| *b == Btn::More).map(|&(_, r)| r);
+        let iw = iw.max(more.map_or(0, |r| r.w - 2 * fs));
+        let ih = l.status_h - 3 * fs;
+        let (pad, step) = (3 * fs, ih + 3 * fs);
+        let n = POPUP.len() as i32;
+        let pw = iw + 2 * pad;
+        let ph = n * step - 3 * fs + 2 * pad;
+        let right = more.map_or(l.w - 3 * fs, |r| r.x + r.w);
+        let px = (right - fs - pw).max(fs);
+        let py = (l.table_h - 2 * fs - ph).max(fs);
+        self.scene.fill_rect(px + fs, py + fs, pw, ph, 0x00_00_00);
+        let panel = Rect { x: px, y: py, w: pw, h: ph };
+        Self::bevel(&mut self.scene, panel, fs, false);
+        self.popup_panel = Some(Rect { x: px - fs, y: py - fs, w: pw + 2 * fs, h: ph + 2 * fs });
+        self.popup_btns.clear();
+        for (i, (btn, label, key)) in POPUP.into_iter().enumerate() {
+            let r = Rect { x: px + pad, y: py + pad + i as i32 * step, w: iw, h: ih };
+            let on = self.item_enabled(btn);
+            let down = self.btn_down == Some(btn);
+            Self::bevel(&mut self.scene, r, fs, down);
+            let s = if down { fs } else { 0 };
+            let (tx, ty) = (r.x + 4 * fs + s, r.y + 2 * fs + s);
+            let kx = r.x + r.w - 4 * fs - text_width(key, fs) + s;
+            if on {
+                self.scene.text(tx, ty, fs, 0, label);
+                if keys {
+                    self.scene.text(kx, ty, fs, 0x40_40_40, key);
+                }
+            } else {
+                // Greyed out and etched, like a disabled menu item.
+                for (dx, c) in [(fs, 0xFF_FF_FF), (0, 0x80_80_80)] {
+                    self.scene.text(tx + dx, ty + dx, fs, c, label);
+                    if keys {
+                        self.scene.text(kx + dx, ty + dx, fs, c, key);
+                    }
+                }
+            }
+            self.popup_btns.push((btn, Rect { x: r.x - fs, y: r.y - fs, w: r.w + 2 * fs, h: r.h + 2 * fs }));
+        }
     }
 
     /// The rules of the current game, in a panel over the table. When they
@@ -1018,35 +1176,50 @@ impl App {
         let short = if self.new_best() { format!("New best! {n}") } else { format!("{word}:{n} Time:{time}") };
         let tiny = format!("{n}  {time}s");
         let pad = 4 * fs;
+        // Right to left: New Game, Games, Help and Undo. Where they don't
+        // all fit (phones), a single "..." button opens them as a menu.
         let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
-        // The buttons always show; the text shrinks to make room for them.
-        let fits = |left: &str, new: &str, help: &str| {
-            pad + text_width(left, fs) + 4 * fs + btn_w(new) + btn_w("Games") + btn_w(help) + 6 * fs <= l.w - pad
+        let more_w = text_width("...", fs) + 16 * fs;
+        let fits = |left: &str, btns: &[(Btn, &str)]| {
+            let bw: i32 = btns.iter().map(|&(b, t)| if b == Btn::More { more_w } else { btn_w(t) } + 3 * fs).sum();
+            pad + text_width(left, fs) + 4 * fs + bw - 2 * fs <= l.w - pad
         };
-        let (left, label, help) = [
-            (&full, "New Game", "Help"),
-            (&full, "New", "Help"),
-            (&short, "New", "Help"),
-            (&short, "New", "?"),
-            (&tiny, "New", "?"),
+        let wide = |new| [(Btn::New, new), (Btn::Games, "Games"), (Btn::Help, "Help"), (Btn::Undo, "Undo")];
+        let (long, brief) = (wide("New Game"), wide("New"));
+        let compact = [(Btn::More, "...")];
+        let (left, btns): (&String, &[(Btn, &str)]) = [
+            (&full, &long[..]),
+            (&full, &brief[..]),
+            (&short, &brief[..]),
+            (&full, &compact[..]),
+            (&short, &compact[..]),
         ]
         .into_iter()
-        .find(|(t, b, h)| fits(t, b, h))
-        .unwrap_or((&tiny, "New", "?"));
+        .find(|(t, b)| fits(t, b))
+        .unwrap_or((&tiny, &compact[..]));
         self.scene.text(pad, ty, fs, 0, left);
 
         // Bevelled buttons at the right end of the bar.
         let (by, bh) = (y0 + 2 * fs, l.status_h - 3 * fs);
         let mut right_x = l.w - pad;
         self.buttons.clear();
-        for (btn, text) in [(Btn::New, label), (Btn::Games, "Games"), (Btn::Help, help)] {
-            let bw = btn_w(text);
+        for &(btn, text) in btns {
+            let bw = if btn == Btn::More { more_w } else { btn_w(text) };
             let bx = right_x - bw;
-            let down = self.btn_down == Some(btn) || (btn == Btn::Help && self.help);
-            let r = Rect { x: bx, y: by, w: bw, h: bh };
-            Self::bevel(&mut self.scene, r, fs, down);
+            let down = self.btn_down == Some(btn)
+                || (btn == Btn::Help && self.help)
+                || (btn == Btn::More && self.popup);
+            Self::bevel(&mut self.scene, Rect { x: bx, y: by, w: bw, h: bh }, fs, down);
             let shift = if down { fs } else { 0 };
-            self.scene.text(bx + 4 * fs + shift, ty + shift, fs, 0, text);
+            let tx = bx + (bw - text_width(text, fs)) / 2 + shift;
+            // The dots sit on the baseline; lift them to the middle.
+            let ty = if btn == Btn::More { ty - 2 * fs } else { ty };
+            if self.item_enabled(btn) {
+                self.scene.text(tx, ty + shift, fs, 0, text);
+            } else {
+                self.scene.text(tx + fs, ty + fs, fs, 0xFF_FF_FF, text);
+                self.scene.text(tx, ty, fs, 0x80_80_80, text);
+            }
             self.buttons.push((btn, Rect { x: bx - fs, y: by - fs, w: bw + 2 * fs, h: bh + 2 * fs }));
             right_x = bx - 3 * fs;
         }
@@ -1621,7 +1794,7 @@ mod tests {
         app.action(Action::Cancel);
         assert!(app.scores_view.is_none() && app.current() == Some(Kind::Spider));
         app.frame();
-        assert_eq!(app.buttons.len(), 3);
+        assert_eq!(app.buttons.len(), 4);
     }
 
     #[test]
@@ -1642,6 +1815,23 @@ mod tests {
         (r.x + r.w / 2, r.y + r.h / 2)
     }
 
+    /// A button in the status bar, or else an item of the "..." menu,
+    /// opening it.
+    fn item(app: &mut App, b: Btn) -> (i32, i32) {
+        app.frame();
+        if !app.popup && app.buttons.iter().any(|(x, _)| *x == b) {
+            return button(app, b);
+        }
+        if !app.popup {
+            let more = button(app, Btn::More);
+            click(app, more);
+            app.frame();
+        }
+        assert!(app.popup);
+        let r = app.popup_btns.iter().find(|(x, _)| *x == b).expect("item drawn").1;
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
     fn click(app: &mut App, (x, y): (i32, i32)) {
         app.mouse_down(x, y, Button::Left);
         app.mouse_up(x, y, Button::Left);
@@ -1655,25 +1845,98 @@ mod tests {
             for (_, r) in &app.buttons {
                 assert!(r.x >= 0 && r.x + r.w <= w, "{w}x{h}: {r:?}");
             }
-            // Right to left: New Game, Games, Help.
             for pair in app.buttons.windows(2) {
                 assert!(pair[1].1.x + pair[1].1.w <= pair[0].1.x, "buttons overlap at {w}x{h}");
             }
-            assert_eq!(app.buttons.len(), 3);
+            // Narrow windows (phones) get one "..." button; wider ones all four.
+            let phone = w < 500 * app.layout.fs;
+            assert_eq!(app.buttons.len(), if phone { 1 } else { 4 }, "{w}x{h}");
             app.game.draw();
             let before = app.game.s.stock.len();
-            let (x, y) = button(&app, Btn::New);
-            // Pressing only sinks the button; letting go elsewhere does nothing.
+            let (x, y) = item(&mut app, Btn::New);
+            assert_eq!(app.popup, phone);
+            if phone {
+                // The "..." button opens a menu over the table, inside the window.
+                save(app.frame().0, &format!("popup_{w}x{h}"));
+                let panel = app.popup_panel.unwrap();
+                assert!(panel.x >= 0 && panel.x + panel.w <= w && panel.y >= 0, "{w}x{h}: {panel:?}");
+                assert!(panel.y + panel.h <= app.layout.table_h + app.layout.fs, "{w}x{h}: {panel:?}");
+                assert_eq!(app.popup_btns.len(), 4);
+                for pair in app.popup_btns.windows(2) {
+                    assert!(pair[0].1.y + pair[0].1.h <= pair[1].1.y, "items overlap at {w}x{h}");
+                }
+            }
+            // Pressing only sinks the item; letting go elsewhere does nothing.
             app.mouse_down(x, y, Button::Left);
             assert_eq!(app.btn_down, Some(Btn::New));
             save(app.frame().0, "button_down");
             app.mouse_up(x, 10, Button::Left);
             assert_eq!(app.game.s.stock.len(), before);
-            // A full click deals again.
+            assert_eq!(app.popup, phone);
+            // A full click deals again, and closes the menu.
             click(&mut app, (x, y));
             assert!(app.game.s.waste.is_empty() && app.game.s.stock.len() == 24);
+            assert!(!app.popup);
             save(app.frame().0, &format!("button_{w}x{h}"));
         }
+    }
+
+    #[test]
+    fn popup_undoes_and_closes() {
+        let mut app = App::new(1080, 2200, 3.0, Some(Kind::Klondike));
+        app.frame();
+        // Nothing to undo yet: the item is greyed out and does nothing.
+        let undo = item(&mut app, Btn::Undo);
+        assert!(!app.item_enabled(Btn::Undo));
+        click(&mut app, undo);
+        assert!(app.popup);
+        // A click on the table closes the menu without touching the cards.
+        let stock = app.game.s.stock.len();
+        let stock_at = (app.layout.slot(Pile::Stock).0 + 5, app.layout.top_y + 5);
+        click(&mut app, stock_at);
+        assert!(!app.popup);
+        assert_eq!(app.game.s.stock.len(), stock);
+        // The "..." button toggles it.
+        app.frame();
+        let more = button(&app, Btn::More);
+        click(&mut app, more);
+        assert!(app.popup);
+        click(&mut app, more);
+        assert!(!app.popup);
+        // Undo takes back the last move.
+        app.game.draw();
+        let undo = item(&mut app, Btn::Undo);
+        click(&mut app, undo);
+        assert!(!app.popup);
+        assert_eq!(app.game.s.stock.len(), stock);
+        // Keys close it too.
+        item(&mut app, Btn::Undo);
+        app.action(Action::AutoPlay);
+        assert!(!app.popup);
+        // While the rules show, "..." closes them and opens the menu.
+        app.action(Action::Help);
+        app.frame();
+        click(&mut app, more);
+        assert!(!app.help && app.popup);
+        let help = item(&mut app, Btn::Help);
+        click(&mut app, help);
+        assert!(app.help && !app.popup);
+    }
+
+    #[test]
+    fn popup_pauses_the_win_animation() {
+        let mut app = App::new(1080, 2200, 3.0, Some(Kind::Klondike));
+        win_klondike(&mut app, 3);
+        assert!(app.win.is_some());
+        app.frame();
+        let more = button(&app, Btn::More);
+        click(&mut app, more);
+        assert!(app.popup && app.win.is_some());
+        assert_eq!(app.next_wakeup(), None);
+        assert!(!app.item_enabled(Btn::Undo) && !app.item_enabled(Btn::Help));
+        let new = item(&mut app, Btn::New);
+        click(&mut app, new);
+        assert!(app.win.is_none() && !app.game.won());
     }
 
     #[test]
@@ -1698,7 +1961,7 @@ mod tests {
             // Leave for the menu and come back: the same deal carries on.
             app.game.draw();
             let stock = app.game.s.stock.len();
-            let games = button(&app, Btn::Games);
+            let games = item(&mut app, Btn::Games);
             click(&mut app, games);
             assert_eq!(app.take_nav(), Some(None));
             app.frame();
@@ -1743,8 +2006,8 @@ mod tests {
                 let mut app = App::new(w, h, scale, Some(kind));
                 app.frame();
                 let before: Vec<usize> = app.game.s.tableau.iter().map(|t| t.len()).collect();
-                // The Help button opens the rules...
-                let help = button(&app, Btn::Help);
+                // The Help item opens the rules...
+                let help = item(&mut app, Btn::Help);
                 click(&mut app, help);
                 assert!(app.help, "{kind:?}");
                 let (table_h, tab_y) = (app.layout.table_h, app.layout.tab_y);
@@ -1766,11 +2029,15 @@ mod tests {
                 app.action(Action::Help);
                 app.action(Action::Cancel);
                 assert!(!app.help && app.current() == Some(kind));
-                // Clicking Help again while open just closes the panel.
+                // Clicking Help (or "...") again while open closes the panel.
+                let help = item(&mut app, Btn::Help);
                 click(&mut app, help);
                 assert!(app.help);
-                click(&mut app, help);
+                let again = if app.buttons.iter().any(|(b, _)| *b == Btn::Help) { Btn::Help } else { Btn::More };
+                let at = button(&app, again);
+                click(&mut app, at);
                 assert!(!app.help);
+                assert_eq!(app.popup, again == Btn::More);
             }
         }
     }

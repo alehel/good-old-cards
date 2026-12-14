@@ -14,7 +14,8 @@ Four games are included:
 
 On the first start a menu asks which game to play. Each game has a **Help** button (or `F1`) that explains its
 rules, scoring and shortcuts. The **Games** button in the status bar (or `Esc`) brings it back;
-picking the game you came from carries on with the same deal.
+picking the game you came from carries on with the same deal. On narrow screens such as phones, the
+**Undo**, **New Game**, **Games** and **Help** buttons are folded into a **...** button that opens them as a menu.
 
 ![The game menu](screenshots/menu.png)
 
@@ -78,7 +79,7 @@ browser's back and forward buttons move between the menu and the games.
 `.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The menu will then be at `https://<user>.github.io/good-old-cards/`, and Spider, for example, at
 `https://<user>.github.io/good-old-cards/spider/`.
 
-On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **New Game** in the status bar to deal again, **Games** to switch games or **Help** (**?** on narrow screens) for the rules.
+On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **...** in the status bar for a menu with **Undo**, **New Game**, **Games** and **Help**.
 
 ## How to play
 
@@ -92,7 +93,7 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | Deal from the stock / recycle the waste | Click the stock |
 | Send a card to the foundation | Double-click it |
 | Move everything possible to the foundations | Right-click, or `A` |
-| Undo | `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
+| Undo | The **Undo** button in the status bar, `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
 | New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
 | Klondike: switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 | Spider: switch between 1 suit (the default), 2 and 4 suits (starts a new game) | `F3` |
