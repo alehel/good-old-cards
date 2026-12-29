@@ -15,7 +15,7 @@ Four games are included:
 On the first start a menu asks which game to play. Each game has a **Help** button (or `F1`) that explains its
 rules, scoring and shortcuts. The **Games** button in the status bar (or `Esc`) brings it back;
 picking the game you came from carries on with the same deal. On narrow screens such as phones, the
-**Undo**, **New Game**, **Games** and **Help** buttons are folded into a **...** button that opens them as a menu.
+**Undo**, **New Game**, **Reset**, **Games** and **Help** buttons are folded into a **...** button that opens them as a menu.
 
 ![The game menu](screenshots/menu.png)
 
@@ -79,7 +79,7 @@ browser's back and forward buttons move between the menu and the games.
 `.github/workflows/pages.yml` builds the site on every push and publishes it from `main`. To turn it on, go to the repository's **Settings → Pages** and set **Source** to **GitHub Actions**. The menu will then be at `https://<user>.github.io/good-old-cards/`, and Spider, for example, at
 `https://<user>.github.io/good-old-cards/spider/`.
 
-On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **...** in the status bar for a menu with **Undo**, **New Game**, **Games** and **Help**.
+On touch screens, tap a game on the menu, drag cards with one finger, tap the stock to deal, double-tap a card to send it to the foundation, and tap **...** in the status bar for a menu with **Undo**, **New Game**, **Reset**, **Games** and **Help**.
 
 ## How to play
 
@@ -94,6 +94,7 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | Send a card to the foundation | Double-click it |
 | Move everything possible to the foundations | Right-click, or `A` |
 | Undo | The **Undo** button in the status bar, `Ctrl+Z` (`Cmd+Z` on macOS) or `Backspace` |
+| Start the same deal over | The **Reset** button in the status bar, or `R`. The score, moves and clock start over too. |
 | New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
 | Klondike: switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 | Spider: switch between 1 suit (the default), 2 and 4 suits (starts a new game) | `F3` |
@@ -132,7 +133,8 @@ Each game keeps its ten best wins, with the time and date (UTC), plus how many g
 current and longest winning streaks. Klondike draw-one and draw-three have separate tables, as do Spider's 1, 2 and 4
 suits. FreeCell ranks by fewest moves; the others by score. Equal results go to the faster game.
 
-A game counts as played from its first move. Starting another game without winning it ends the streak.
+A game counts as played from its first move. Starting another game without winning it ends the streak. Resetting a game
+and playing it again still counts as the same game.
 
 The menu shows each game's best result and win count, and the win banner says where a new result landed. **Reset**
 on the high-score screen clears one table after a second press.

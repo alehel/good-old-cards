@@ -29,7 +29,7 @@ pub fn rules(kind: Kind) -> &'static [(&'static str, &'static str)] {
             (
                 "Shortcuts",
                 "Double-click a card to send it to a foundation. Right-click or press A to send every card that can \
-                 go. Ctrl+Z undoes, F2 deals a new game.",
+                 go. Ctrl+Z undoes, R starts the same deal over, F2 deals a new game.",
             ),
         ],
         Kind::FreeCell => &[
@@ -52,7 +52,7 @@ pub fn rules(kind: Kind) -> &'static [(&'static str, &'static str)] {
             (
                 "Tips",
                 "Cards no other card could still need go to the foundations by themselves. Nearly every deal can be \
-                 won, so plan ahead and keep the cells free. Ctrl+Z undoes.",
+                 won, so plan ahead and keep the cells free. Ctrl+Z undoes, R starts the same deal over.",
             ),
         ],
         Kind::Spider => &[
@@ -76,7 +76,7 @@ pub fn rules(kind: Kind) -> &'static [(&'static str, &'static str)] {
             (
                 "Shortcuts",
                 "Double-click a card to move it and the cards on it to the best column: onto the same suit if \
-                 possible. Ctrl+Z undoes, F2 deals a new game.",
+                 possible. Ctrl+Z undoes, R starts the same deal over, F2 deals a new game.",
             ),
         ],
         Kind::Yukon => &[
@@ -92,7 +92,7 @@ pub fn rules(kind: Kind) -> &'static [(&'static str, &'static str)] {
             (
                 "Shortcuts",
                 "Double-click a card to send it to a foundation. Right-click or press A to send every card that can \
-                 go. Ctrl+Z undoes, F2 deals a new game.",
+                 go. Ctrl+Z undoes, R starts the same deal over, F2 deals a new game.",
             ),
         ],
     }

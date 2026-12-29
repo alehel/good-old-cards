@@ -15,6 +15,8 @@ use crate::winanim::WinAnim;
 
 pub enum Action {
     NewGame,
+    /// Start the current deal over.
+    Reset,
     Undo,
     /// Switch the game's option (draw 1/3, Spider suits); starts a new game.
     NextMode,
@@ -49,13 +51,19 @@ enum Btn {
     Help,
     Games,
     New,
+    Reset,
     Undo,
 }
 
 /// The pop-up menu's items, top to bottom: Undo, used most, sits nearest
 /// the "..." button.
-const POPUP: [(Btn, &str, &str); 4] =
-    [(Btn::Help, "Help", "F1"), (Btn::Games, "Games", "Esc"), (Btn::New, "New Game", "F2"), (Btn::Undo, "Undo", "Ctrl+Z")];
+const POPUP: [(Btn, &str, &str); 5] = [
+    (Btn::Help, "Help", "F1"),
+    (Btn::Games, "Games", "Esc"),
+    (Btn::Reset, "Reset", "R"),
+    (Btn::New, "New Game", "F2"),
+    (Btn::Undo, "Undo", "Ctrl+Z"),
+];
 
 /// Where the rules panel was last drawn, for scrolling it.
 struct HelpView {
@@ -462,6 +470,7 @@ impl App {
             }
             Action::ScrollLines(_) | Action::ScrollPages(_) => {}
             Action::NewGame => self.new_game(),
+            Action::Reset => self.reset_game(),
             Action::NextMode => {
                 let k = self.game.kind;
                 let modes = k.modes();
@@ -498,11 +507,12 @@ impl App {
         }
     }
 
-    /// Can this pop-up item be used right now? Undo and Help wait while the
-    /// cards are bouncing.
+    /// Can this button or pop-up item be used right now? Undo, Reset and
+    /// Help wait while the cards are bouncing.
     fn item_enabled(&self, b: Btn) -> bool {
         match b {
             Btn::Undo => self.win.is_none() && self.game.can_undo(),
+            Btn::Reset => self.win.is_none() && self.game.can_reset(),
             Btn::Help => self.win.is_none(),
             _ => true,
         }
@@ -546,6 +556,17 @@ impl App {
         self.close_help();
         self.close_popup();
         self.scene_dirty = true;
+    }
+
+    /// Start the current deal over. It still counts as the same game in the
+    /// statistics, so `counted` stays as it is.
+    fn reset_game(&mut self) {
+        if self.game.reset() {
+            self.drag = None;
+            self.last_click = None;
+            self.notice = None;
+            self.scene_dirty = true;
+        }
     }
 
     fn btn_at(&self, x: i32, y: i32) -> Option<Btn> {
@@ -805,6 +826,7 @@ impl App {
                 match btn {
                     Btn::Undo => self.action(Action::Undo),
                     Btn::New => self.new_game(),
+                    Btn::Reset => self.reset_game(),
                     Btn::Games => self.navigate(None),
                     Btn::Help => self.action(Action::Help),
                     Btn::More => {}
@@ -1177,7 +1199,7 @@ impl App {
         let tiny = format!("{n}  {time}s");
         let tinier = n.to_string();
         let pad = 4 * fs;
-        // Right to left: New Game, Games, Help and Undo. Where they don't
+        // Right to left: New Game, Reset, Games, Help and Undo. Where they don't
         // all fit (phones), a single "..." button opens them as a menu.
         let btn_w = |label: &str| text_width(label, fs) + 8 * fs;
         let more_w = text_width("...", fs) + 16 * fs;
@@ -1185,7 +1207,9 @@ impl App {
             let bw: i32 = btns.iter().map(|&(b, t)| if b == Btn::More { more_w } else { btn_w(t) } + 3 * fs).sum();
             pad + text_width(left, fs) + 4 * fs + bw - 2 * fs <= l.w - pad
         };
-        let wide = |new| [(Btn::New, new), (Btn::Games, "Games"), (Btn::Help, "Help"), (Btn::Undo, "Undo")];
+        let wide = |new| {
+            [(Btn::New, new), (Btn::Reset, "Reset"), (Btn::Games, "Games"), (Btn::Help, "Help"), (Btn::Undo, "Undo")]
+        };
         let (long, brief) = (wide("New Game"), wide("New"));
         let compact = [(Btn::More, "...")];
         let (left, btns): (&String, &[(Btn, &str)]) = [
@@ -1798,7 +1822,7 @@ mod tests {
         app.action(Action::Cancel);
         assert!(app.scores_view.is_none() && app.current() == Some(Kind::Spider));
         app.frame();
-        assert_eq!(app.buttons.len(), 4);
+        assert_eq!(app.buttons.len(), 5);
     }
 
     #[test]
@@ -1852,9 +1876,9 @@ mod tests {
             for pair in app.buttons.windows(2) {
                 assert!(pair[1].1.x + pair[1].1.w <= pair[0].1.x, "buttons overlap at {w}x{h}");
             }
-            // Narrow windows (phones) get one "..." button; wider ones all four.
+            // Narrow windows (phones) get one "..." button; wider ones all five.
             let phone = w < 500 * app.layout.fs;
-            assert_eq!(app.buttons.len(), if phone { 1 } else { 4 }, "{w}x{h}");
+            assert_eq!(app.buttons.len(), if phone { 1 } else { 5 }, "{w}x{h}");
             app.game.draw();
             let before = app.game.s.stock.len();
             let (x, y) = item(&mut app, Btn::New);
@@ -1865,7 +1889,7 @@ mod tests {
                 let panel = app.popup_panel.unwrap();
                 assert!(panel.x >= 0 && panel.x + panel.w <= w && panel.y >= 0, "{w}x{h}: {panel:?}");
                 assert!(panel.y + panel.h <= app.layout.table_h + app.layout.fs, "{w}x{h}: {panel:?}");
-                assert_eq!(app.popup_btns.len(), 4);
+                assert_eq!(app.popup_btns.len(), 5);
                 for pair in app.popup_btns.windows(2) {
                     assert!(pair[0].1.y + pair[0].1.h <= pair[1].1.y, "items overlap at {w}x{h}");
                 }
@@ -1882,6 +1906,38 @@ mod tests {
             assert!(app.game.s.waste.is_empty() && app.game.s.stock.len() == 24);
             assert!(!app.popup);
             save(app.frame().0, &format!("button_{w}x{h}"));
+        }
+    }
+
+    #[test]
+    fn reset_button() {
+        for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0)] {
+            let mut app = App::new(w, h, scale, Some(Kind::Klondike));
+            // Nothing to reset before the first move.
+            let reset = item(&mut app, Btn::Reset);
+            assert!(!app.item_enabled(Btn::Reset));
+            click(&mut app, reset);
+            app.close_popup();
+            let deal = app.game.s.tableau.clone();
+            let stock = app.game.s.stock.clone();
+            app.game.draw();
+            app.after_move();
+            let board = app.board_index(app.board());
+            let played = app.tables[board].played;
+            let reset = item(&mut app, Btn::Reset);
+            click(&mut app, reset);
+            assert!(!app.popup);
+            assert!(app.game.s.tableau == deal && app.game.s.stock == stock && app.game.s.waste.is_empty());
+            // The key does the same, and it all counts as one game.
+            app.game.draw();
+            app.after_move();
+            app.action(Action::Reset);
+            assert!(app.game.s.stock == stock && !app.game.running());
+            assert_eq!(app.tables[board].played, played);
+            // A won game can't be reset.
+            win_klondike(&mut app, 3);
+            app.action(Action::Reset);
+            assert!(app.game.won());
         }
     }
 

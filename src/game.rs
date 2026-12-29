@@ -230,6 +230,8 @@ pub struct Game {
     /// See `Kind::modes`.
     pub mode: u8,
     pub s: State,
+    /// The table as it was dealt, for `reset`.
+    deal: State,
     undo: Vec<State>,
     start: Option<Instant>,
     finished_secs: Option<u64>,
@@ -298,7 +300,7 @@ impl Game {
                 s.score = 500;
             }
         }
-        Game { kind, mode, s, undo: Vec::new(), start: None, finished_secs: None }
+        Game { kind, mode, deal: s.clone(), s, undo: Vec::new(), start: None, finished_secs: None }
     }
 
     pub fn draw_three(&self) -> bool {
@@ -346,6 +348,23 @@ impl Game {
             return false;
         }
         self.s = self.undo.pop().unwrap();
+        true
+    }
+
+    /// Has the game been started, and not been won yet?
+    pub fn can_reset(&self) -> bool {
+        self.running()
+    }
+
+    /// Put the cards back as they were dealt, with the score, moves and
+    /// clock starting over.
+    pub fn reset(&mut self) -> bool {
+        if !self.can_reset() {
+            return false;
+        }
+        self.s = self.deal.clone();
+        self.undo.clear();
+        self.start = None;
         true
     }
 
@@ -743,6 +762,25 @@ mod tests {
     }
 
     #[test]
+    fn reset_restores_the_deal() {
+        for kind in Kind::ALL {
+            let mut g = Game::new(kind, kind.modes()[0], &mut Rng::new(5));
+            let (cards, score) = (all_cards(&g), g.score());
+            assert!(!g.reset(), "{kind:?}: nothing to reset yet");
+            // Any legal move will do.
+            let moved = g.draw()
+                || kind.piles().into_iter().any(|from| {
+                    (0..g.s.pile(from).len()).any(|i| kind.piles().into_iter().any(|to| g.move_cards(from, i, to)))
+                });
+            assert!(moved && all_cards(&g) != cards, "{kind:?}");
+            assert!(g.reset());
+            assert_eq!(all_cards(&g), cards, "{kind:?}");
+            assert_eq!((g.score(), g.s.moves, g.elapsed()), (score, 0, 0));
+            assert!(!g.running() && !g.can_undo() && !g.can_reset());
+        }
+    }
+
+    #[test]
     fn rules() {
         let mut g = Game::new(Kind::Klondike, 1, &mut Rng::new(7));
         g.s.tableau[0] = vec![up(0, 8)];
@@ -848,5 +886,6 @@ mod tests {
         assert_eq!(g.auto_play(), 52);
         assert!(g.won());
         assert!(!g.can_undo());
+        assert!(!g.reset());
     }
 }
