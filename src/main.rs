@@ -10,6 +10,7 @@
 
 mod app;
 mod art;
+mod finish;
 mod font;
 mod game;
 mod help;

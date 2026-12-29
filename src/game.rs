@@ -235,6 +235,8 @@ pub struct Game {
     undo: Vec<State>,
     start: Option<Instant>,
     finished_secs: Option<u64>,
+    /// The clock stopped here because the game is finishing itself.
+    stopped_secs: Option<u64>,
 }
 
 impl Game {
@@ -300,7 +302,7 @@ impl Game {
                 s.score = 500;
             }
         }
-        Game { kind, mode, deal: s.clone(), s, undo: Vec::new(), start: None, finished_secs: None }
+        Game { kind, mode, deal: s.clone(), s, undo: Vec::new(), start: None, finished_secs: None, stopped_secs: None }
     }
 
     pub fn draw_three(&self) -> bool {
@@ -321,6 +323,7 @@ impl Game {
 
     pub fn elapsed(&self) -> u64 {
         self.finished_secs
+            .or(self.stopped_secs)
             .unwrap_or_else(|| self.start.map(|s| s.elapsed().as_secs()).unwrap_or(0))
     }
 
@@ -348,6 +351,7 @@ impl Game {
             return false;
         }
         self.s = self.undo.pop().unwrap();
+        self.stopped_secs = None;
         true
     }
 
@@ -365,6 +369,7 @@ impl Game {
         self.s = self.deal.clone();
         self.undo.clear();
         self.start = None;
+        self.stopped_secs = None;
         true
     }
 
@@ -681,6 +686,61 @@ impl Game {
         }
     }
 
+    /// Klondike: the stock and waste are used up, and the cards on the table
+    /// can all go to the foundations without any other move. That is always
+    /// so once every card is face up.
+    pub fn can_finish(&self) -> bool {
+        if self.kind != Kind::Klondike || self.won() || !self.s.stock.is_empty() || !self.s.waste.is_empty() {
+            return false;
+        }
+        // A card going home never keeps another from doing so, so the order
+        // doesn't matter: if this gets stuck, every order does.
+        let mut home = [0u8; 4];
+        for f in &self.s.foundations {
+            if let Some(c) = f.last() {
+                home[c.suit as usize] = c.rank;
+            }
+        }
+        let mut left: Vec<&[Card]> = self.s.tableau.iter().map(|t| t.as_slice()).collect();
+        loop {
+            let mut moved = false;
+            for t in &mut left {
+                while let Some((c, rest)) = t.split_last()
+                    && home[c.suit as usize] + 1 == c.rank
+                {
+                    home[c.suit as usize] = c.rank;
+                    *t = rest;
+                    moved = true;
+                }
+            }
+            if !moved {
+                return left.iter().all(|t| t.is_empty());
+            }
+        }
+    }
+
+    /// Stop the clock, so that watching the cards go home costs no points.
+    pub fn stop_clock(&mut self) {
+        self.stopped_secs = Some(self.elapsed());
+    }
+
+    /// Send the lowest card that fits to a foundation, and tell which column
+    /// it left and which foundation it went to. There is no undo point: Undo
+    /// takes back the move that started the finish.
+    pub fn finish_step(&mut self) -> Option<(Pile, usize)> {
+        let (_, t, f) = (0..self.s.tableau.len())
+            .filter_map(|t| {
+                let c = *self.s.tableau[t].last()?;
+                let f = (0..self.s.foundations.len()).find(|&f| c.up && self.can_drop(&[c], Pile::Foundation(f)))?;
+                Some((c.rank, t, f))
+            })
+            .min()?;
+        let from = Pile::Tableau(t);
+        self.apply_move(from, self.s.tableau[t].len() - 1, Pile::Foundation(f));
+        self.check_win();
+        Some((from, f))
+    }
+
     fn check_win(&mut self) {
         if self.finished_secs.is_none() && self.s.foundations.iter().all(|f| f.len() == 13) {
             let secs = self.elapsed();
@@ -872,6 +932,46 @@ mod tests {
         assert_eq!(g.score(), 500 - 1 + 100);
         assert!(g.undo());
         assert!(g.s.foundations[0].is_empty());
+    }
+
+    #[test]
+    fn klondike_finishes_once_nothing_is_left_to_deal() {
+        let mut g = Game::new(Kind::Klondike, 1, &mut Rng::new(3));
+        assert!(!g.can_finish());
+        let down = |suit, rank| Card { suit, rank, up: false };
+        g.s = State::empty(Kind::Klondike);
+        for s in 0..4u8 {
+            g.s.foundations[s as usize] = (1..=11).map(|r| up(s, r)).collect();
+        }
+        g.s.tableau[0] = vec![up(0, 13), up(1, 12)];
+        g.s.tableau[1] = vec![down(1, 13), up(0, 12)];
+        g.s.tableau[2] = vec![up(2, 13), up(3, 12)];
+        g.s.tableau[3] = vec![up(3, 13)];
+        // Not while there is a card to deal or to play from the waste.
+        g.s.stock = vec![down(2, 12)];
+        assert!(!g.can_finish());
+        g.s.waste = vec![up(2, 12)];
+        g.s.stock.clear();
+        assert!(!g.can_finish());
+        // The last waste card is played: the rest can go home, the face-down
+        // king included.
+        assert!(g.move_cards(Pile::Waste, 0, Pile::Tableau(3)));
+        assert!(g.can_finish());
+        g.stop_clock();
+        let mut ranks = Vec::new();
+        while let Some((_, f)) = g.finish_step() {
+            ranks.push(g.s.foundations[f].last().unwrap().rank);
+        }
+        assert_eq!(ranks, [12, 12, 12, 12, 13, 13, 13, 13]);
+        assert!(g.won() && !g.can_finish());
+        // 5 from the waste, 8 cards home and one turned over.
+        assert_eq!(g.score(), 5 + 80 + 5);
+
+        // A card buried under one that needs it first: no finish.
+        g = Game::new(Kind::Klondike, 1, &mut Rng::new(3));
+        g.s = State::empty(Kind::Klondike);
+        g.s.tableau[0] = vec![down(0, 1), up(0, 2)];
+        assert!(!g.can_finish());
     }
 
     #[test]

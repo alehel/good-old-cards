@@ -17,8 +17,8 @@ pub fn rules(kind: Kind) -> &'static [(&'static str, &'static str)] {
             (
                 "Stock",
                 "Click the stock to deal cards onto the waste, three at a time or one at a time (F3 switches and \
-                 deals again). The top waste card can be played. When the stock is empty, click it to turn the waste \
-                 over and go through it again.",
+                 deals again). The top waste card can be played. Click the empty stock to turn the waste \
+                 over. With both empty, the rest go home by themselves.",
             ),
             (
                 "Scoring",
