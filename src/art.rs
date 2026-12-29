@@ -69,12 +69,13 @@ fn heart_raw(u: f32, v: f32) -> bool {
 /// Inside test for a suit symbol in unit space (`u`, `v` in -1..1, y down).
 fn suit_in(suit: u8, u: f32, v: f32) -> bool {
     match suit {
+        // Slim leaves and stem, so it isn't taken for a spade on small cards.
         0 => {
-            circle(u, v, 0.0, -0.5, 0.4)
-                || circle(u, v, -0.47, 0.12, 0.4)
-                || circle(u, v, 0.47, 0.12, 0.4)
-                || circle(u, v, 0.0, 0.0, 0.26)
-                || tri((u, v), (0.0, 0.05), (-0.36, 0.97), (0.36, 0.97))
+            circle(u, v, 0.0, -0.56, 0.35)
+                || circle(u, v, -0.51, 0.16, 0.35)
+                || circle(u, v, 0.51, 0.16, 0.35)
+                || circle(u, v, 0.0, -0.04, 0.2)
+                || tri((u, v), (0.0, -0.1), (-0.25, 0.97), (0.25, 0.97))
         }
         1 => u.abs() / 0.76 + v.abs() <= 1.0,
         2 => heart_raw(u, v + 0.05),
