@@ -261,6 +261,7 @@ impl ApplicationHandler for Shell {
                     Key::Named(NamedKey::F2) => Action::NewGame,
                     Key::Named(NamedKey::F3) => Action::NextMode,
                     Key::Named(NamedKey::Escape) => Action::Cancel,
+                    Key::Named(NamedKey::Enter) => Action::Confirm,
                     Key::Named(NamedKey::Backspace) => Action::Undo,
                     Key::Named(NamedKey::ArrowLeft) => Action::Prev,
                     Key::Named(NamedKey::ArrowRight) => Action::Next,

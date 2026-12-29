@@ -98,8 +98,11 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 | New game | The **New Game** button in the status bar, `F2` or `Ctrl+N` |
 | Klondike: switch between draw-three (the default) and draw-one (starts a new game) | `F3` |
 | Spider: switch between 1 suit (the default), 2 and 4 suits (starts a new game) | `F3` |
+| Answer the warning before a game in progress is lost | Click a button, or press `Enter` to go ahead and `Esc` to cancel |
 | High scores | The **High scores** button on the menu or the win banner, or `H` |
 | High scores: the previous or next game's table | **Prev** / **Next**, or `←` / `→` |
+
+**New Game**, **Reset** and `F3` ask first if you have started the game and not won it yet.
 
 Some moves depend on the game:
 

@@ -23,6 +23,8 @@ pub enum Action {
     AutoPlay,
     /// Cancel a drag; otherwise go to the menu, or back from it.
     Cancel,
+    /// Say yes to the warning that is showing.
+    Confirm,
     /// Pick the n-th game on the menu.
     Pick(usize),
     /// Open or close the high-score screen.
@@ -64,6 +66,15 @@ const POPUP: [(Btn, &str, &str); 5] = [
     (Btn::New, "New Game", "F2"),
     (Btn::Undo, "Undo", "Ctrl+Z"),
 ];
+
+/// What the player is being warned about: each of these throws away the game
+/// in progress.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    New,
+    Reset,
+    NextMode,
+}
 
 /// Where the rules panel was last drawn, for scrolling it.
 struct HelpView {
@@ -154,6 +165,12 @@ pub struct App {
     /// A button or pop-up item held down (they act on release, like real
     /// buttons).
     btn_down: Option<Btn>,
+    /// The warning showing over the table, its panel and its buttons (true =
+    /// go ahead) as last drawn, and the button held down.
+    ask: Option<Ask>,
+    ask_panel: Option<Rect>,
+    ask_btns: Vec<(bool, Rect)>,
+    ask_down: Option<bool>,
     /// A message shown in the status bar until the next click.
     notice: Option<&'static str>,
     /// Every high-score table, and each one as last read from storage.
@@ -219,6 +236,10 @@ impl App {
             popup_panel: None,
             popup_btns: Vec::new(),
             btn_down: None,
+            ask: None,
+            ask_panel: None,
+            ask_btns: Vec::new(),
+            ask_down: None,
             notice: None,
             boards: Board::all(),
             tables: Board::all().into_iter().map(load_table).collect(),
@@ -380,6 +401,7 @@ impl App {
         self.btn_down = None;
         self.notice = None;
         self.scores_view = None;
+        self.close_ask();
         self.close_help();
         self.close_popup();
         match kind {
@@ -424,6 +446,15 @@ impl App {
             }
             return;
         }
+        if self.ask.is_some() {
+            // The warning wants an answer before anything else.
+            match a {
+                Action::Confirm => self.answer(true),
+                Action::Cancel => self.answer(false),
+                _ => {}
+            }
+            return;
+        }
         if let Action::Scores = a {
             // The table of the game just won, or of the game being played
             // (with the option picked last, on the menu).
@@ -452,7 +483,7 @@ impl App {
                     self.scroll_by(n.saturating_mul(page));
                     return;
                 }
-                Action::Pick(_) => {}
+                Action::Pick(_) | Action::Confirm => {}
                 // Any other key that does something closes the rules first.
                 _ => self.close_help(),
             }
@@ -469,15 +500,9 @@ impl App {
                 }
             }
             Action::ScrollLines(_) | Action::ScrollPages(_) => {}
-            Action::NewGame => self.new_game(),
-            Action::Reset => self.reset_game(),
-            Action::NextMode => {
-                let k = self.game.kind;
-                let modes = k.modes();
-                let next = modes[(modes.iter().position(|&m| m == self.game.mode).unwrap_or(0) + 1) % modes.len()];
-                self.modes[Kind::ALL.iter().position(|&x| x == k).unwrap()] = next;
-                self.new_game();
-            }
+            Action::NewGame => self.request(Ask::New),
+            Action::Reset => self.request(Ask::Reset),
+            Action::NextMode => self.request(Ask::NextMode),
             Action::Undo => {
                 if self.drag.is_none() && self.game.undo() {
                     self.scene_dirty = true;
@@ -491,8 +516,64 @@ impl App {
                     None => self.navigate(None),
                 }
             }
-            Action::Pick(_) | Action::Scores | Action::Prev | Action::Next => {}
+            Action::Confirm | Action::Pick(_) | Action::Scores | Action::Prev | Action::Next => {}
         }
+    }
+
+    /// The option after the one being played.
+    fn next_mode(&self) -> u8 {
+        let modes = self.game.kind.modes();
+        modes[(modes.iter().position(|&m| m == self.game.mode).unwrap_or(0) + 1) % modes.len()]
+    }
+
+    /// Do something that throws away the game on the table, warning first if
+    /// it has been started and not won yet.
+    fn request(&mut self, what: Ask) {
+        if !self.game.running() {
+            self.carry_out(what);
+            return;
+        }
+        self.ask = Some(what);
+        self.ask_panel = None;
+        self.ask_btns.clear();
+        self.ask_down = None;
+        self.drag = None;
+        self.last_click = None;
+        self.scene_dirty = true;
+    }
+
+    fn answer(&mut self, yes: bool) {
+        if let Some(what) = self.ask
+            && yes
+        {
+            self.carry_out(what);
+        }
+        self.close_ask();
+    }
+
+    fn carry_out(&mut self, what: Ask) {
+        match what {
+            Ask::New => self.new_game(),
+            Ask::Reset => self.reset_game(),
+            Ask::NextMode => {
+                let next = self.next_mode();
+                self.modes[Kind::ALL.iter().position(|&x| x == self.game.kind).unwrap()] = next;
+                self.new_game();
+            }
+        }
+    }
+
+    fn close_ask(&mut self) {
+        if self.ask.take().is_some() {
+            self.ask_panel = None;
+            self.ask_btns.clear();
+            self.ask_down = None;
+            self.scene_dirty = true;
+        }
+    }
+
+    fn ask_btn_at(&self, x: i32, y: i32) -> Option<bool> {
+        self.ask_btns.iter().find(|(_, r)| r.contains(x, y)).map(|&(b, _)| b)
     }
 
     fn close_popup(&mut self) {
@@ -615,6 +696,18 @@ impl App {
             if b == Button::Left {
                 self.menu_down = self.menu_at(x, y);
                 self.scene_dirty |= self.menu_down.is_some();
+            }
+            return;
+        }
+        // While a warning shows, only its buttons work; a click outside it
+        // cancels.
+        if self.ask.is_some() {
+            if b == Button::Left {
+                self.ask_down = self.ask_btn_at(x, y);
+                self.scene_dirty |= self.ask_down.is_some();
+                if self.ask_panel.is_some_and(|r| !r.contains(x, y)) {
+                    self.close_ask();
+                }
             }
             return;
         }
@@ -794,6 +887,15 @@ impl App {
             }
             return;
         }
+        if self.ask.is_some() {
+            if let Some(btn) = self.ask_down.take() {
+                self.scene_dirty = true;
+                if self.ask_btn_at(x, y) == Some(btn) {
+                    self.answer(btn);
+                }
+            }
+            return;
+        }
         if let Some(d) = self.help_drag.take() {
             if !d.moved {
                 self.close_help();
@@ -825,8 +927,8 @@ impl App {
                 self.close_popup();
                 match btn {
                     Btn::Undo => self.action(Action::Undo),
-                    Btn::New => self.new_game(),
-                    Btn::Reset => self.reset_game(),
+                    Btn::New => self.action(Action::NewGame),
+                    Btn::Reset => self.action(Action::Reset),
                     Btn::Games => self.navigate(None),
                     Btn::Help => self.action(Action::Help),
                     Btn::More => {}
@@ -1022,6 +1124,54 @@ impl App {
         self.render_status();
         if self.popup {
             self.render_popup();
+        }
+        if self.ask.is_some() {
+            self.render_ask();
+        }
+    }
+
+    /// The warning before a game in progress is thrown away: a grey panel in
+    /// the middle of the table with a button to go ahead and one to cancel.
+    fn render_ask(&mut self) {
+        let Some(ask) = self.ask else { return };
+        let k = self.game.kind;
+        let (title, warning, yes) = match ask {
+            Ask::Reset => ("Reset this game?".to_string(), "You will lose all your progress.", "Reset"),
+            Ask::NextMode if k.modes().len() > 1 => {
+                (format!("Switch to {}?", k.mode_label(self.next_mode())), "The current game will be lost.", "Switch")
+            }
+            _ => ("Start a new game?".to_string(), "The current game will be lost.", "New Game"),
+        };
+        let (w, h) = (self.layout.w, self.layout.table_h);
+        // Sizes are in text units `u`; the title is twice as big.
+        let btn_w = |u: i32| text_width(yes, u).max(text_width("Cancel", u)) + 16 * u;
+        let panel_w = |u: i32| {
+            text_width(&title, 2 * u).max(text_width(warning, u)).max(2 * btn_w(u) + 8 * u) + 20 * u
+        };
+        let panel_h = |u: i32| 10 * u + 14 * u + 8 * u + 7 * u + 12 * u + 17 * u + 9 * u;
+        let mut u = (self.layout.fs * 3 / 2).max(1);
+        while u > 1 && (panel_w(u) + 6 * u > w || panel_h(u) + 6 * u > h) {
+            u -= 1;
+        }
+        let (pw, ph) = (panel_w(u), panel_h(u));
+        let (px, py) = ((w - pw) / 2, ((h - ph) / 2).max(u));
+        let img = &mut self.scene;
+        img.fill_rect(px + u, py + u, pw, ph, 0x00_00_00);
+        Self::bevel(img, Rect { x: px, y: py, w: pw, h: ph }, u, false);
+        self.ask_panel = Some(Rect { x: px - u, y: py - u, w: pw + 2 * u, h: ph + 2 * u });
+        img.text(px + (pw - text_width(&title, 2 * u)) / 2, py + 10 * u, 2 * u, 0, &title);
+        img.text(px + (pw - text_width(warning, u)) / 2, py + 32 * u, u, 0, warning);
+        self.ask_btns.clear();
+        let bw = btn_w(u);
+        let mut x = px + (pw - 2 * bw - 8 * u) / 2;
+        for (btn, label) in [(true, yes), (false, "Cancel")] {
+            let r = Rect { x, y: py + 51 * u, w: bw, h: 17 * u };
+            let down = self.ask_down == Some(btn);
+            Self::bevel(img, r, u, down);
+            let s = if down { u } else { 0 };
+            img.text(x + (bw - text_width(label, u)) / 2 + s, r.y + 5 * u + s, u, 0, label);
+            self.ask_btns.push((btn, Rect { x: r.x - u, y: r.y - u, w: r.w + 2 * u, h: r.h + 2 * u }));
+            x += bw + 8 * u;
         }
     }
 
@@ -1736,6 +1886,7 @@ mod tests {
         // one starts.
         for _ in 0..2 {
             app.action(Action::NewGame);
+            app.action(Action::Confirm);
             assert!(app.game.draw());
             app.after_move();
         }
@@ -1901,11 +2052,72 @@ mod tests {
             app.mouse_up(x, 10, Button::Left);
             assert_eq!(app.game.s.stock.len(), before);
             assert_eq!(app.popup, phone);
-            // A full click deals again, and closes the menu.
+            // A full click closes the menu and warns; saying yes deals again.
             click(&mut app, (x, y));
+            assert!(!app.popup);
+            assert_eq!((app.ask, app.game.s.stock.len()), (Some(Ask::New), before));
+            save(app.frame().0, &format!("ask_{w}x{h}"));
+            answer(&mut app, true);
             assert!(app.game.s.waste.is_empty() && app.game.s.stock.len() == 24);
             assert!(!app.popup);
             save(app.frame().0, &format!("button_{w}x{h}"));
+        }
+    }
+
+    /// Click a button of the warning.
+    fn answer(app: &mut App, yes: bool) {
+        app.frame();
+        let r = app.ask_btns.iter().find(|(b, _)| *b == yes).expect("warning drawn").1;
+        click(app, (r.x + r.w / 2, r.y + r.h / 2));
+        assert_eq!(app.ask, None);
+    }
+
+    #[test]
+    fn warns_before_losing_a_game() {
+        for (w, h, scale) in [(1000, 760, 1.0), (1080, 2200, 3.0), (400, 320, 1.0), (320, 480, 1.0)] {
+            for (key, ask) in [(0, Ask::New), (1, Ask::Reset), (2, Ask::NextMode)] {
+                let press = |app: &mut App| {
+                    app.action(match key {
+                        0 => Action::NewGame,
+                        1 => Action::Reset,
+                        _ => Action::NextMode,
+                    })
+                };
+                let mut app = App::new(w, h, scale, Some(Kind::Klondike));
+                // Nothing to lose before the first move.
+                press(&mut app);
+                assert_eq!(app.ask, None);
+                app.game.draw();
+                let mode = app.game.mode;
+                let kept = |app: &App| app.ask.is_none() && !app.game.s.waste.is_empty() && app.game.mode == mode;
+
+                press(&mut app);
+                assert_eq!(app.ask, Some(ask));
+                save(app.frame().0, &format!("ask_{ask:?}_{w}x{h}"));
+                let p = app.ask_panel.unwrap();
+                assert!(p.x >= 0 && p.x + p.w <= w && p.y >= 0 && p.y + p.h <= app.layout.table_h, "{w}x{h}: {p:?}");
+                // Other keys, and clicks on the panel itself, do nothing.
+                for a in [Action::NewGame, Action::Undo, Action::Help, Action::Scores, Action::Pick(1)] {
+                    app.action(a);
+                }
+                click(&mut app, (p.x + 3, p.y + 3));
+                assert_eq!(app.ask, Some(ask));
+                // Cancel, Esc and a click outside all keep the game.
+                answer(&mut app, false);
+                assert!(kept(&app));
+                press(&mut app);
+                app.action(Action::Cancel);
+                assert!(kept(&app) && app.current().is_some());
+                press(&mut app);
+                app.frame();
+                click(&mut app, (1, 1));
+                assert!(kept(&app));
+                // Going ahead doesn't.
+                press(&mut app);
+                answer(&mut app, true);
+                assert!(!app.game.running() && app.game.s.waste.is_empty());
+                assert_eq!(app.game.mode != mode, ask == Ask::NextMode);
+            }
         }
     }
 
@@ -1927,11 +2139,13 @@ mod tests {
             let reset = item(&mut app, Btn::Reset);
             click(&mut app, reset);
             assert!(!app.popup);
+            answer(&mut app, true);
             assert!(app.game.s.tableau == deal && app.game.s.stock == stock && app.game.s.waste.is_empty());
             // The key does the same, and it all counts as one game.
             app.game.draw();
             app.after_move();
             app.action(Action::Reset);
+            app.action(Action::Confirm);
             assert!(app.game.s.stock == stock && !app.game.running());
             assert_eq!(app.tables[board].played, played);
             // A won game can't be reset.
