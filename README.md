@@ -27,7 +27,7 @@ picking the game you came from carries on with the same deal. On narrow screens 
 
 - One ~2.5 MB executable. Everything is drawn in code, so there are no image, font or sound files.
 - It paints into a CPU framebuffer ([softbuffer]) inside a [winit] window. It doesn't use a GPU context, a web view or an async runtime.
-- The app only runs when something happens. It sleeps between input events, wakes once a second to update the clock while a game is running, and runs at about 60 fps only during the win animation.
+- The app only runs when something happens. It sleeps between input events, wakes once a second to update the clock while a game is running, and runs at about 60 fps only while cards move by themselves (Klondike's automatic finish and the win animation).
 - Card faces are drawn once for each card size and cached. After that, each frame is just copying those images onto the screen.
 - Only the parts of the screen that change are redrawn and sent to the window. Dragging a card updates about two card-sized rectangles per frame, not the whole window. This matters most in the browser, where every pixel sent to the canvas has to be converted.
 
@@ -102,6 +102,9 @@ On touch screens, tap a game on the menu, drag cards with one finger, tap the st
 
 Some moves depend on the game:
 
+- **Klondike**: once the stock and waste are empty and the cards left can all go to the foundations, they fly there
+  by themselves. The clock stops meanwhile. Undo stops them and takes back your last move; right-click or `A` skips
+  to the end.
 - **FreeCell**: double-clicking a card that can't go to a foundation puts it in a free cell. Several cards can be
   moved at once if there are enough free cells and empty columns to move them one by one. Cards that no other card
   could still need go to the foundations by themselves.
@@ -150,6 +153,7 @@ stay with that browser on that device. The desktop app keeps them as `scores-*` 
 | `src/platform.rs` | Which game to start: the page address on the web, the settings file or command line on the desktop. Where high scores are stored. |
 | `src/scores.rs` | High-score tables and statistics: ranking, streaks and the text format they are saved in |
 | `src/art.rs` | Card faces, back and slots, drawn with anti-aliasing |
+| `src/finish.rs` | Klondike's automatic finish: the last cards flying to the foundations |
 | `src/winanim.rs` | The win cascade |
 | `src/layout.rs` | Positions that scale with the window size |
 | `src/render.rs`, `src/font.rs` | A small software rasterizer and a 5×7 bitmap font |

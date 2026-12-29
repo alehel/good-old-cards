@@ -5,6 +5,7 @@ use std::time::Duration;
 use web_time::Instant;
 
 use crate::art::{CardArt, FELT};
+use crate::finish::Finish;
 use crate::game::{Card, Game, Kind, Pile, Rng};
 use crate::help;
 use crate::layout::{Layout, Placed};
@@ -128,12 +129,14 @@ pub struct App {
     placed: Vec<Placed>,
     drag: Option<Drag>,
     win: Option<WinAnim>,
+    /// The remaining cards are flying home by themselves.
+    finish: Option<Finish>,
     last_click: Option<(Instant, Pile, usize)>,
     scene_dirty: bool,
     status_dirty: bool,
     canvas_dirty: bool,
-    /// Where the dragged cards were last drawn on the canvas.
-    drag_drawn: Option<Rect>,
+    /// Where dragged or flying cards were last drawn on the canvas.
+    moving_drawn: Vec<Rect>,
     /// Parts of the canvas changed since the last `frame()`.
     damage: Damage,
     /// The status-bar buttons, as last drawn.
@@ -200,11 +203,12 @@ impl App {
             placed: Vec::new(),
             drag: None,
             win: None,
+            finish: None,
             last_click: None,
             scene_dirty: true,
             status_dirty: true,
             canvas_dirty: true,
-            drag_drawn: None,
+            moving_drawn: Vec::new(),
             damage: Damage::Full,
             buttons: Vec::new(),
             popup: false,
@@ -352,6 +356,9 @@ impl App {
         self.scene.resize(w, h);
         self.canvas.resize(w, h);
         self.drag = None;
+        if let Some(f) = self.finish.as_mut() {
+            f.land();
+        }
         self.scene_dirty = true;
         self.damage = Damage::Full;
     }
@@ -366,6 +373,11 @@ impl App {
     /// Switch to a game or the menu without reporting it back (for the
     /// browser's back and forward buttons).
     pub fn show(&mut self, kind: Option<Kind>) {
+        // A finish waits behind the menu, but leaving for another game (or
+        // coming back with only the last cards still in the air) ends it.
+        if kind.is_some_and(|k| k != self.game.kind || self.game.won()) {
+            self.complete_finish();
+        }
         self.drag = None;
         self.win = None;
         self.menu_down = None;
@@ -454,7 +466,7 @@ impl App {
         }
         match a {
             Action::Help => {
-                if self.drag.is_none() && self.win.is_none() {
+                if self.drag.is_none() && self.item_enabled(Btn::Help) {
                     self.help = true;
                     self.help_scroll = 0;
                     self.scene_dirty = true;
@@ -471,6 +483,8 @@ impl App {
             }
             Action::Undo => {
                 if self.drag.is_none() && self.game.undo() {
+                    // Also stops a finish, taking back the move before it.
+                    self.finish = None;
                     self.scene_dirty = true;
                 }
             }
@@ -499,11 +513,11 @@ impl App {
     }
 
     /// Can this pop-up item be used right now? Undo and Help wait while the
-    /// cards are bouncing.
+    /// cards are bouncing, and Help while they fly home.
     fn item_enabled(&self, b: Btn) -> bool {
         match b {
             Btn::Undo => self.win.is_none() && self.game.can_undo(),
-            Btn::Help => self.win.is_none(),
+            Btn::Help => self.win.is_none() && self.finish.is_none(),
             _ => true,
         }
     }
@@ -533,6 +547,7 @@ impl App {
     }
 
     fn new_game(&mut self) {
+        self.complete_finish();
         let k = self.game.kind;
         self.game = Game::new(k, self.mode_of(k), &mut self.rng);
         self.win = None;
@@ -568,7 +583,16 @@ impl App {
         self.score_btns.iter().find(|(_, r)| r.contains(x, y)).map(|&(b, _)| b)
     }
 
+    /// Skip the rest of a finish: every card is home, and the win counts.
+    fn complete_finish(&mut self) {
+        if self.finish.take().is_some() {
+            while self.game.finish_step().is_some() {}
+            self.after_move();
+        }
+    }
+
     fn auto_play(&mut self) {
+        self.complete_finish();
         if self.drag.is_none() && self.win.is_none() && self.game.auto_play() > 0 {
             self.after_move();
         }
@@ -579,6 +603,9 @@ impl App {
         self.record_progress();
         if self.game.won() && self.win.is_none() {
             self.win = Some(WinAnim::new(Instant::now(), self.game.s.foundations.len()));
+        } else if self.game.can_finish() {
+            self.game.stop_clock();
+            self.finish = Some(Finish::new(Instant::now()));
         }
     }
 
@@ -672,6 +699,10 @@ impl App {
         }
         if b == Button::Right {
             self.auto_play();
+            return;
+        }
+        // The cards can't be touched while they fly home.
+        if self.finish.is_some() {
             return;
         }
         if self.scene_dirty {
@@ -871,6 +902,9 @@ impl App {
             // The cards hold still while the pop-up menu is open over them.
             return (!w.done && !self.popup).then_some(w.next_tick);
         }
+        if let Some(f) = &self.finish {
+            return (!self.popup).then_some(f.next_tick);
+        }
         let start = self.game.started_at().filter(|_| self.game.running())?;
         Some(start + Duration::from_secs(self.game.elapsed() + 1))
     }
@@ -897,6 +931,16 @@ impl App {
                 return true;
             }
             return drew.is_some();
+        }
+        if let Some(f) = self.finish.as_mut() {
+            if self.popup {
+                return false;
+            }
+            self.scene_dirty |= f.tick(now, &mut self.game, &self.layout);
+            if f.done(&self.game) {
+                self.complete_finish();
+            }
+            return true;
         }
         if self.game.running() {
             self.status_dirty = true;
@@ -946,16 +990,16 @@ impl App {
                 self.canvas.copy_from(&self.scene);
             }
             self.canvas_dirty = false;
-            self.drag_drawn = None;
+            self.moving_drawn.clear();
             if self.win.as_ref().is_some_and(|w| w.done) && self.scores_view.is_none() {
                 self.draw_banner();
             }
         }
         // While the win animation runs the canvas accumulates its trails.
         if self.win.is_none() {
-            // Move the dragged cards: restore what was under them, then draw
-            // them at the new spot. Only those two rectangles change.
-            if let Some(old) = self.drag_drawn.take() {
+            // Move the dragged or flying cards: restore what was under them,
+            // then draw them at the new spot. Only those rectangles change.
+            for old in self.moving_drawn.drain(..) {
                 self.canvas.copy_rect(&self.scene, old);
                 self.damage.add(old);
             }
@@ -966,8 +1010,17 @@ impl App {
                     self.canvas.blit(self.art.get(c), fx, fy + i as i32 * fan, self.layout.h);
                 }
                 let r = Rect { x: fx, y: fy, w: self.layout.cw, h: self.layout.ch + (d.cards.len() as i32 - 1) * fan };
-                self.drag_drawn = Some(r);
+                self.moving_drawn.push(r);
                 self.damage.add(r);
+            }
+            // Behind the pop-up menu they are part of the scene instead.
+            if let Some(f) = self.finish.as_ref().filter(|_| !self.popup && !self.menu && self.scores_view.is_none()) {
+                for (c, x, y) in f.cards(&self.layout) {
+                    self.canvas.blit(self.art.get(c), x, y, self.layout.table_h);
+                    let r = Rect { x, y, w: self.layout.cw, h: self.layout.ch };
+                    self.moving_drawn.push(r);
+                    self.damage.add(r);
+                }
             }
         }
         (&self.canvas, std::mem::take(&mut self.damage))
@@ -988,11 +1041,24 @@ impl App {
             if skip.is_some_and(|(pile, idx)| p.pile == pile && p.idx >= idx) {
                 continue;
             }
+            // Cards still on their way to a foundation are drawn in the air.
+            let mut len = self.game.s.pile(p.pile).len();
+            if let (Some(f), Pile::Foundation(i)) = (&self.finish, p.pile) {
+                len -= f.in_air(i);
+                if p.idx >= len {
+                    continue;
+                }
+            }
             // Only the top few cards of a squared-up pile can be seen.
-            if l.covered(p, self.game.s.pile(p.pile).len()) {
+            if l.covered(p, len) {
                 continue;
             }
             self.scene.blit(self.art.get(p.card), p.x, p.y, l.table_h);
+        }
+        if let Some(f) = self.finish.as_ref().filter(|_| self.popup) {
+            for (c, x, y) in f.cards(l) {
+                self.scene.blit(self.art.get(c), x, y, l.table_h);
+            }
         }
         if self.help {
             self.render_help();
@@ -1812,6 +1878,125 @@ mod tests {
         app.show(None);
         assert_eq!(app.tables[0], Table::default());
         assert!(app.frame().0.px != with, "the best result is drawn on the menu");
+    }
+
+    /// A Klondike game whose last waste card is about to be played, by
+    /// double-clicking it. Returns the app after that move.
+    fn finishing(w: i32, h: i32, scale: f64) -> App {
+        let mut app = App::new(w, h, scale, Some(Kind::Klondike));
+        let up = |suit, rank| Card { suit, rank, up: true };
+        let mut s = crate::game::State::empty(Kind::Klondike);
+        for t in 0..4u8 {
+            s.foundations[t as usize] = (1..=6).map(|r| up(t, r)).collect();
+            // Alternating colours: clubs with hearts, spades with diamonds.
+            s.tableau[t as usize] = (8..=13).rev().map(|r| up(if r % 2 == 0 { t } else { (t + 2) % 4 }, r)).collect();
+        }
+        s.tableau[4] = vec![up(0, 7)];
+        s.tableau[5] = vec![up(1, 7)];
+        s.tableau[6] = vec![up(2, 7)];
+        s.waste = vec![up(3, 7)];
+        app.game.s = s;
+        app.scene_dirty = true;
+        app.frame();
+        let (x, y) = app.layout.slot(Pile::Waste);
+        assert!(app.finish.is_none());
+        click(&mut app, (x + 5, y + 5));
+        click(&mut app, (x + 5, y + 5));
+        assert!(app.finish.is_some() && !app.game.won());
+        app
+    }
+
+    #[test]
+    fn klondike_finishes_by_itself() {
+        let mut app = finishing(1000, 760, 1.0);
+        let secs = app.game.elapsed();
+        app.frame();
+        let mut t = Instant::now();
+        let mut most = 0;
+        let mut frames = 0;
+        while app.finish.is_some() {
+            assert!(app.next_wakeup().is_some());
+            t += Duration::from_millis(16);
+            assert!(app.on_timer(t));
+            let flying = app.finish.as_ref().map_or(0, |f| f.cards(&app.layout).count());
+            most = most.max(flying);
+            let shown = app.frame().0.px.clone();
+            save(&app.canvas, &format!("finish_{frames:03}"));
+            // The incremental canvas matches a from-scratch composition.
+            if frames % 10 == 0 && app.win.is_none() {
+                app.scene_dirty = true;
+                app.damage = Damage::Full;
+                assert!(app.frame().0.px == shown, "frame {frames} differs from a full redraw");
+            }
+            // Clicks on the table change nothing.
+            if app.finish.is_some() {
+                let at = (app.layout.col_x(1) + 5, app.layout.tab_y + 5);
+                click(&mut app, at);
+                assert!(app.drag.is_none());
+            }
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        assert!(most > 1, "cards overlap in the air");
+        assert!(app.game.won() && app.win.is_some());
+        assert_eq!(app.game.elapsed(), secs);
+        assert_eq!(app.last_win.unwrap().0, app.board());
+    }
+
+    #[test]
+    fn finish_can_be_undone_skipped_and_paused() {
+        let run = |app: &mut App, n: u32| {
+            let t = Instant::now();
+            for i in 1..=n {
+                app.on_timer(t + Duration::from_millis(16) * i);
+                app.frame();
+            }
+        };
+        // Undo stops it and takes back the move that started it.
+        let mut app = finishing(1000, 760, 1.0);
+        run(&mut app, 40);
+        assert!(app.game.s.foundations[0].len() > 6);
+        app.action(Action::Undo);
+        assert!(app.finish.is_none());
+        assert_eq!(app.game.s.waste.len(), 1);
+        assert!(app.game.s.foundations.iter().all(|f| f.len() == 6));
+
+        // Auto-play skips to the end.
+        let mut app = finishing(1000, 760, 1.0);
+        run(&mut app, 40);
+        app.action(Action::AutoPlay);
+        assert!(app.finish.is_none() && app.win.is_some() && app.game.won());
+
+        // Leaving for a new game still counts the win.
+        let mut app = finishing(1000, 760, 1.0);
+        let wins = load_table(app.board()).won;
+        run(&mut app, 40);
+        app.action(Action::NewGame);
+        assert!(app.finish.is_none() && app.win.is_none() && !app.game.won());
+        assert_eq!(load_table(app.board()).won, wins + 1);
+
+        // The game menu and the "..." menu hold it, and it carries on after.
+        let mut app = finishing(1080, 2200, 3.0);
+        run(&mut app, 40);
+        let before = app.game.s.foundations.clone();
+        app.action(Action::Cancel);
+        assert_eq!(app.next_wakeup(), None);
+        run(&mut app, 40);
+        app.action(Action::Cancel);
+        app.frame();
+        let more = button(&app, Btn::More);
+        click(&mut app, more);
+        assert!(app.popup);
+        assert_eq!(app.next_wakeup(), None);
+        run(&mut app, 40);
+        assert_eq!(app.game.s.foundations, before);
+        assert!(!app.item_enabled(Btn::Help));
+        save(app.frame().0, "finish_popup");
+        click(&mut app, more);
+        // A new window size lands the cards in the air.
+        app.resize(1000, 760, 1.0);
+        run(&mut app, 400);
+        assert!(app.finish.is_none() && app.win.is_some());
     }
 
     fn button(app: &App, b: Btn) -> (i32, i32) {
