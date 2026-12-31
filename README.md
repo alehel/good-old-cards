@@ -143,7 +143,7 @@ A game counts as played from its first move. Starting another game without winni
 and playing it again still counts as the same game.
 
 The menu shows each game's best result and win count, and the win banner says where a new result landed. **Reset**
-on the high-score screen clears one table after a second press.
+on the high-score screen clears one table, after asking you to confirm.
 
 The browser version keeps the tables in the site's local storage (keys starting with `good-old-cards:`), so they
 stay with that browser on that device. The desktop app keeps them as `scores-*` files next to `last-game`.
