@@ -69,12 +69,14 @@ const POPUP: [(Btn, &str, &str); 5] = [
 ];
 
 /// What the player is being warned about: each of these throws away the game
-/// in progress.
+/// in progress, or a high-score table.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ask {
     New,
     Reset,
     NextMode,
+    /// Clear the table on the high-score screen.
+    ClearScores,
 }
 
 /// Where the rules panel was last drawn, for scrolling it.
@@ -184,8 +186,6 @@ pub struct App {
     /// Its buttons as last drawn, and the one held down.
     score_btns: Vec<(ScoreBtn, Rect)>,
     score_down: Option<ScoreBtn>,
-    /// Reset was pressed once; pressing it again clears the table.
-    reset_armed: bool,
     /// The menu's and the win banner's High scores buttons, as last drawn.
     menu_scores: Option<Rect>,
     banner_btn: Option<Rect>,
@@ -250,7 +250,6 @@ impl App {
             scores_view: None,
             score_btns: Vec::new(),
             score_down: None,
-            reset_armed: false,
             menu_scores: None,
             banner_btn: None,
             counted: false,
@@ -296,7 +295,6 @@ impl App {
         self.close_popup();
         self.scores_view = Some(self.board_index(b));
         self.score_down = None;
-        self.reset_armed = false;
         self.drag = None;
         self.menu_down = None;
         self.btn_down = None;
@@ -315,7 +313,6 @@ impl App {
         if let Some(i) = self.scores_view {
             let n = self.boards.len() as isize;
             self.scores_view = Some((i as isize + step).rem_euclid(n) as usize);
-            self.reset_armed = false;
             self.scene_dirty = true;
         }
     }
@@ -329,7 +326,6 @@ impl App {
         {
             *rank = None;
         }
-        self.reset_armed = false;
         self.scene_dirty = true;
     }
 
@@ -449,20 +445,20 @@ impl App {
     pub fn action(&mut self, a: Action) {
         // Any key that does something closes the pop-up menu first.
         self.close_popup();
-        if self.scores_view.is_some() {
-            match a {
-                Action::Scores | Action::Cancel => self.close_scores(),
-                Action::Prev => self.page_scores(-1),
-                Action::Next => self.page_scores(1),
-                _ => {}
-            }
-            return;
-        }
         if self.ask.is_some() {
             // The warning wants an answer before anything else.
             match a {
                 Action::Confirm => self.answer(true),
                 Action::Cancel => self.answer(false),
+                _ => {}
+            }
+            return;
+        }
+        if self.scores_view.is_some() {
+            match a {
+                Action::Scores | Action::Cancel => self.close_scores(),
+                Action::Prev => self.page_scores(-1),
+                Action::Next => self.page_scores(1),
                 _ => {}
             }
             return;
@@ -548,6 +544,10 @@ impl App {
             self.carry_out(what);
             return;
         }
+        self.open_ask(what);
+    }
+
+    fn open_ask(&mut self, what: Ask) {
         self.ask = Some(what);
         self.ask_panel = None;
         self.ask_btns.clear();
@@ -575,6 +575,7 @@ impl App {
                 self.modes[Kind::ALL.iter().position(|&x| x == self.game.kind).unwrap()] = next;
                 self.new_game();
             }
+            Ask::ClearScores => self.reset_scores(),
         }
     }
 
@@ -719,6 +720,18 @@ impl App {
     }
 
     pub fn mouse_down(&mut self, x: i32, y: i32, b: Button) {
+        // While a warning shows, only its buttons work; a click outside it
+        // cancels.
+        if self.ask.is_some() {
+            if b == Button::Left {
+                self.ask_down = self.ask_btn_at(x, y);
+                self.scene_dirty |= self.ask_down.is_some();
+                if self.ask_panel.is_some_and(|r| !r.contains(x, y)) {
+                    self.close_ask();
+                }
+            }
+            return;
+        }
         if self.scores_view.is_some() {
             if b == Button::Left {
                 self.score_down = self.score_btn_at(x, y);
@@ -730,18 +743,6 @@ impl App {
             if b == Button::Left {
                 self.menu_down = self.menu_at(x, y);
                 self.scene_dirty |= self.menu_down.is_some();
-            }
-            return;
-        }
-        // While a warning shows, only its buttons work; a click outside it
-        // cancels.
-        if self.ask.is_some() {
-            if b == Button::Left {
-                self.ask_down = self.ask_btn_at(x, y);
-                self.scene_dirty |= self.ask_down.is_some();
-                if self.ask_panel.is_some_and(|r| !r.contains(x, y)) {
-                    self.close_ask();
-                }
             }
             return;
         }
@@ -896,6 +897,15 @@ impl App {
         if b != Button::Left {
             return;
         }
+        if self.ask.is_some() {
+            if let Some(btn) = self.ask_down.take() {
+                self.scene_dirty = true;
+                if self.ask_btn_at(x, y) == Some(btn) {
+                    self.answer(btn);
+                }
+            }
+            return;
+        }
         if self.scores_view.is_some() {
             if let Some(btn) = self.score_down.take() {
                 self.scene_dirty = true;
@@ -904,8 +914,7 @@ impl App {
                         ScoreBtn::Prev => self.page_scores(-1),
                         ScoreBtn::Next => self.page_scores(1),
                         ScoreBtn::Close => self.close_scores(),
-                        ScoreBtn::Reset if self.reset_armed => self.reset_scores(),
-                        ScoreBtn::Reset => self.reset_armed = true,
+                        ScoreBtn::Reset => self.open_ask(Ask::ClearScores),
                     }
                 }
             }
@@ -921,15 +930,6 @@ impl App {
                         let k = self.menu_btns[i].0;
                         self.navigate(Some(k));
                     }
-                }
-            }
-            return;
-        }
-        if self.ask.is_some() {
-            if let Some(btn) = self.ask_down.take() {
-                self.scene_dirty = true;
-                if self.ask_btn_at(x, y) == Some(btn) {
-                    self.answer(btn);
                 }
             }
             return;
@@ -1088,6 +1088,9 @@ impl App {
         if self.scene_dirty {
             if self.scores_view.is_some() {
                 self.render_scores();
+                if self.ask.is_some() {
+                    self.render_ask();
+                }
             } else if self.menu {
                 self.render_menu();
             } else {
@@ -1204,23 +1207,33 @@ impl App {
         }
     }
 
-    /// The warning before a game in progress is thrown away: a grey panel in
-    /// the middle of the table with a button to go ahead and one to cancel.
+    /// The warning before a game in progress or a high-score table is thrown
+    /// away: a grey panel in the middle of the window with a button to go
+    /// ahead and one to cancel.
     fn render_ask(&mut self) {
         let Some(ask) = self.ask else { return };
         let k = self.game.kind;
-        let (title, warning, yes) = match ask {
-            Ask::Reset => ("Reset this game?".to_string(), "You will lose all your progress.", "Reset"),
-            Ask::NextMode if k.modes().len() > 1 => {
-                (format!("Switch to {}?", k.mode_label(self.next_mode())), "The current game will be lost.", "Switch")
+        let mut warning = "The current game will be lost.".to_string();
+        let (title, yes) = match ask {
+            Ask::ClearScores => {
+                let b = self.boards[self.scores_view.unwrap_or(0)];
+                warning = format!("You will lose all {} results.", b.name());
+                ("Reset high scores?".to_string(), "Reset")
             }
-            _ => ("Start a new game?".to_string(), "The current game will be lost.", "New Game"),
+            Ask::Reset => {
+                warning = "You will lose all your progress.".to_string();
+                ("Reset this game?".to_string(), "Reset")
+            }
+            Ask::NextMode if k.modes().len() > 1 => {
+                (format!("Switch to {}?", k.mode_label(self.next_mode())), "Switch")
+            }
+            _ => ("Start a new game?".to_string(), "New Game"),
         };
         let (w, h) = (self.layout.w, self.layout.table_h);
         // Sizes are in text units `u`; the title is twice as big.
         let btn_w = |u: i32| text_width(yes, u).max(text_width("Cancel", u)) + 16 * u;
         let panel_w = |u: i32| {
-            text_width(&title, 2 * u).max(text_width(warning, u)).max(2 * btn_w(u) + 8 * u) + 20 * u
+            text_width(&title, 2 * u).max(text_width(&warning, u)).max(2 * btn_w(u) + 8 * u) + 20 * u
         };
         let panel_h = |u: i32| 10 * u + 14 * u + 8 * u + 7 * u + 12 * u + 17 * u + 9 * u;
         let mut u = (self.layout.fs * 3 / 2).max(1);
@@ -1234,7 +1247,7 @@ impl App {
         Self::bevel(img, Rect { x: px, y: py, w: pw, h: ph }, u, false);
         self.ask_panel = Some(Rect { x: px - u, y: py - u, w: pw + 2 * u, h: ph + 2 * u });
         img.text(px + (pw - text_width(&title, 2 * u)) / 2, py + 10 * u, 2 * u, 0, &title);
-        img.text(px + (pw - text_width(warning, u)) / 2, py + 32 * u, u, 0, warning);
+        img.text(px + (pw - text_width(&warning, u)) / 2, py + 32 * u, u, 0, &warning);
         self.ask_btns.clear();
         let bw = btn_w(u);
         let mut x = px + (pw - 2 * bw - 8 * u) / 2;
@@ -1758,17 +1771,12 @@ impl App {
         }
         iy += 6 * u;
 
-        let reset = if self.reset_armed { "Confirm" } else { "Reset" };
-        let (rw, cw, gap) = (text_width(reset, u) + 8 * u, text_width("Close", u) + 8 * u, 6 * u);
-        let bx = px + (pw - rw - cw - gap) / 2;
-        button(img, ScoreBtn::Reset, bx, iy, reset);
-        button(img, ScoreBtn::Close, bx + rw + gap, iy, "Close");
+        // Reset and Close sit at opposite edges, so neither is hit by mistake.
+        let close_w = text_width("Close", u) + 8 * u;
+        button(img, ScoreBtn::Reset, tx, iy, "Reset");
+        button(img, ScoreBtn::Close, tx + tww - close_w, iy, "Close");
 
-        let hint = if self.reset_armed {
-            "Press Confirm to clear this table"
-        } else {
-            "Left/Right change game   Esc back"
-        };
+        let hint = "Left/Right change game   Esc back";
         let hw = text_width(hint, u);
         if hw <= w {
             img.text((w - hw) / 2, y + ph + 9 * u, u, 0xFF_FF_FF, hint);
@@ -1987,6 +1995,18 @@ mod tests {
                 assert!(r.x >= 0 && r.x + r.w <= w && r.y >= 0 && r.y + r.h <= h, "{w}x{h}: {b:?} {r:?}");
             }
             save(app.frame().0, &format!("scores_empty_{w}x{h}"));
+            // Reset and Close are far apart, and the warning fits the window
+            // with its buttons clear of the Reset button that opened it.
+            let btn = |app: &App, b| app.score_btns.iter().find(|(x, _)| *x == b).unwrap().1;
+            let (reset, close) = (btn(&app, ScoreBtn::Reset), btn(&app, ScoreBtn::Close));
+            assert!(close.x - (reset.x + reset.w) > 2 * reset.w, "{w}x{h}: {reset:?} {close:?}");
+            let at = (reset.x + reset.w / 2, reset.y + reset.h / 2);
+            click(&mut app, at);
+            save(app.frame().0, &format!("scores_ask_{w}x{h}"));
+            let p = app.ask_panel.expect("Reset warns first");
+            assert!(p.x >= 0 && p.x + p.w <= w && p.y >= 0 && p.y + p.h <= h, "{w}x{h}: {p:?}");
+            assert_eq!(app.ask_btn_at(at.0, at.1), None);
+            app.action(Action::Cancel);
             app.action(Action::Cancel);
             assert!(app.scores_view.is_none() && app.current().is_none());
         }
@@ -2016,14 +2036,29 @@ mod tests {
             click(app, (r.x + r.w / 2, r.y + r.h / 2));
             app.frame();
         };
+        let answer = |app: &mut App, yes: bool| {
+            let r = app.ask_btns.iter().find(|(x, _)| *x == yes).unwrap().1;
+            click(app, (r.x + r.w / 2, r.y + r.h / 2));
+            app.frame();
+        };
         press(&mut app, ScoreBtn::Reset);
-        assert!(app.reset_armed);
+        assert_eq!(app.ask, Some(Ask::ClearScores));
+        // The screen behind the warning can't be used.
+        app.action(Action::Next);
+        assert_eq!((app.scores_view, app.ask), (Some(0), Some(Ask::ClearScores)));
+        // Cancel, Esc, or pressing Reset again (outside the warning) keep it.
+        answer(&mut app, false);
+        assert_eq!((app.ask, app.scores_view), (None, Some(0)));
+        press(&mut app, ScoreBtn::Reset);
+        app.action(Action::Cancel);
+        assert_eq!((app.ask, app.scores_view), (None, Some(0)));
+        press(&mut app, ScoreBtn::Reset);
+        press(&mut app, ScoreBtn::Reset);
+        assert_eq!(app.ask, None);
         assert_eq!(app.tables[0].won, 1);
-        press(&mut app, ScoreBtn::Next);
-        assert!(!app.reset_armed, "paging cancels a reset");
-        press(&mut app, ScoreBtn::Prev);
         press(&mut app, ScoreBtn::Reset);
-        press(&mut app, ScoreBtn::Reset);
+        answer(&mut app, true);
+        assert_eq!((app.ask, app.scores_view), (None, Some(0)));
         assert_eq!(app.tables[0], Table::default());
         assert_eq!(crate::platform::load("scores-klondike-3").map(|t| Table::from_text(&t)), Some(Table::default()));
         press(&mut app, ScoreBtn::Close);
